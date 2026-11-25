@@ -2,6 +2,7 @@
 import os
 import sys
 import json
+import math
 import time
 import subprocess
 try:
@@ -10,7 +11,182 @@ except ImportError:
     setproctitle = None
 
 
-__version__ = "1.1.5"
+__version__ = "1.1.6"
+
+MIN_DRAIN_RATE = 0.10
+MAX_DRAIN_RATE = 4.0
+DEFAULT_DRAIN_RATE = 0.50
+MAX_HISTORY_ENTRIES = 48
+
+CHARGING_STATUS_LABELS = {
+    1: "Charging",
+    2: "Charging (Almost Full)",
+    3: "Fully Charged",
+    4: "Charging (Slow)",
+}
+
+
+def _clamp(value, lo, hi):
+    """Clamp numeric value into inclusive [lo, hi] bounds."""
+    return max(lo, min(hi, value))
+
+
+def _wls_slope(points, ref_h, tau_h):
+    """Compute exponentially time-weighted linear regression drain rate (%/hr) over (hours, pct)."""
+    if len(points) < 2:
+        return None, 0.0, 0.0
+    span_h = points[-1][0] - points[0][0]
+    dp_total = points[0][1] - points[-1][1]
+    if span_h < 1.5 or dp_total < 3.0:
+        return None, span_h, dp_total
+    weights = [math.exp(-max(0.0, ref_h - pt[0]) / tau_h) for pt in points]
+    w_sum = sum(weights)
+    if w_sum <= 0.0:
+        return None, span_h, dp_total
+    x_bar = sum(w * pt[0] for w, pt in zip(weights, points)) / w_sum
+    y_bar = sum(w * pt[1] for w, pt in zip(weights, points)) / w_sum
+    denom = sum(w * (pt[0] - x_bar) ** 2 for w, pt in zip(weights, points))
+    if denom <= 1e-6:
+        return None, span_h, dp_total
+    numer = sum(w * (pt[0] - x_bar) * (pt[1] - y_bar) for w, pt in zip(weights, points))
+    slope = -numer / denom
+    if not (MIN_DRAIN_RATE <= slope <= MAX_DRAIN_RATE):
+        return None, span_h, dp_total
+    return slope, span_h, dp_total
+
+
+def estimate_discharge_rate(history, current_percentage, cycle_active_seconds, cycle_start_percent, learned_drain_rate=DEFAULT_DRAIN_RATE):
+    """Estimate current battery drain rate (%/hr) from cycle history and active time.
+
+    Returns (effective_rate, can_learn), where can_learn indicates whether a multi-hour
+    baseline observation was available to update the long-term learned drain rate.
+    """
+    cur_h = max(0.0, float(cycle_active_seconds)) / 3600.0
+    learned = _clamp(float(learned_drain_rate), MIN_DRAIN_RATE, MAX_DRAIN_RATE)
+
+    macro_rate = None
+    cycle_drop = cycle_start_percent - current_percentage
+    if cycle_drop >= 5 and cur_h >= 2.0:
+        r_drop = cycle_drop / cur_h
+        if history:
+            r_drop = min(r_drop, (cycle_drop + 0.5) / cur_h)
+        if MIN_DRAIN_RATE <= r_drop <= MAX_DRAIN_RATE:
+            macro_rate = r_drop
+
+    pts = [
+        (float(p.get("active_seconds", 0.0)) / 3600.0, float(p.get("percent", current_percentage)))
+        for p in (history or [])
+    ]
+    if pts:
+        stall_h = cur_h - pts[-1][0]
+        if stall_h > 0.5:
+            pts_with_now = pts + [(cur_h, float(current_percentage) - 0.25)]
+        else:
+            pts_with_now = pts
+    else:
+        pts_with_now = []
+
+    # 48h time constant smooths diurnal active/sleep cycles across days
+    r_long, span_long, _ = _wls_slope(pts_with_now, cur_h, tau_h=48.0)
+
+    # Recent subset (~2h..12h, >=4% drop) captures sustained high-power loads (e.g. RGB on)
+    r_fast, span_fast, dp_fast = None, 0.0, 0.0
+    if len(pts_with_now) >= 4:
+        sub_fast = []
+        for pt in reversed(pts_with_now):
+            sub_fast.append(pt)
+            if (
+                (pts_with_now[-1][0] - pt[0]) >= 2.0
+                and (pt[1] - pts_with_now[-1][1]) >= 4.0
+                and ((pts_with_now[-1][0] - pt[0]) >= 6.0 or len(sub_fast) >= 8)
+            ):
+                break
+        sub_fast.reverse()
+        if (sub_fast[-1][0] - sub_fast[0][0]) <= 12.0:
+            r_fast, span_fast, dp_fast = _wls_slope(sub_fast, cur_h, tau_h=4.0)
+
+    # Recent 26h subset captures sustained downshifts (e.g. RGB turned off)
+    r_low, span_low, dp_low = None, 0.0, 0.0
+    if len(pts_with_now) >= 4:
+        sub_low = [pt for pt in pts_with_now if (cur_h - pt[0]) <= 26.0]
+        if len(sub_low) >= 3:
+            r_low, span_low, dp_low = _wls_slope(sub_low, cur_h, tau_h=12.0)
+
+    if r_long is not None and macro_rate is not None:
+        cov = _clamp(span_long / max(48.0, cur_h * 0.5), 0.15, 0.65)
+        base_rate = cov * r_long + (1.0 - cov) * macro_rate
+    elif r_long is not None:
+        base_rate = r_long
+    elif macro_rate is not None:
+        base_rate = macro_rate
+    else:
+        base_rate = None
+
+    if base_rate is not None:
+        eff = base_rate
+        if r_fast is not None and r_fast > 1.20:
+            ratio_hi = r_fast / base_rate
+            div_hi = _clamp((ratio_hi - 1.35) / 1.15, 0.0, 1.0)
+            hi_lvl = _clamp((r_fast - 1.20) / 0.60, 0.0, 1.0)
+            ev_hi = _clamp((dp_fast - 3.0) / 4.0, 0.0, 1.0) * _clamp(span_fast / 2.5, 0.0, 1.0)
+            w_fast = 0.85 * hi_lvl * div_hi * ev_hi
+            eff = w_fast * r_fast + (1.0 - w_fast) * eff
+        elif r_fast is not None:
+            eff = 0.08 * r_fast + 0.92 * eff
+
+        if (
+            r_low is not None
+            and r_low < eff
+            and eff > 0.70
+            and span_low >= 12.0
+            and (r_fast is None or r_fast <= r_low * 1.35)
+        ):
+            ratio_lo = eff / r_low
+            div_lo = _clamp((ratio_lo - 1.30) / 0.90, 0.0, 1.0)
+            ev_lo = _clamp((span_low - 12.0) / 12.0, 0.0, 1.0) * _clamp((dp_low - 3.0) / 5.0, 0.0, 1.0)
+            w_low = 0.85 * div_lo * ev_lo
+            eff = w_low * r_low + (1.0 - w_low) * eff
+    elif r_fast is not None:
+        eff = r_fast
+    elif r_low is not None:
+        eff = r_low
+    else:
+        eff = learned
+
+    can_learn = (macro_rate is not None) or (r_long is not None)
+    return _clamp(eff, MIN_DRAIN_RATE, MAX_DRAIN_RATE), can_learn
+
+
+def estimate_charge_seconds_left(charge_samples, current_percentage, status_code=1, now=None):
+    """Estimate remaining seconds to full charge (100%) from current charging session samples."""
+    if status_code == 3 or current_percentage >= 100 or len(charge_samples) < 2:
+        return None
+    ref_now = time.time() if now is None else now
+    t_last, p_last = charge_samples[-1]
+    # Look back up to 30 minutes within the active charging session for >=2% gain over >=60s
+    anchor = None
+    for t_cand, p_cand in charge_samples[:-1]:
+        if (t_last - t_cand) <= 1800.0 and (p_last - p_cand) >= 2 and (t_last - t_cand) >= 60.0:
+            anchor = (t_cand, p_cand)
+            break
+    if anchor is None:
+        t0, p0 = charge_samples[0]
+        if (p_last - p0) >= 2 and (t_last - t0) >= 60.0:
+            anchor = (t0, p0)
+    if anchor is None:
+        return None
+
+    dt_h = (t_last - anchor[0]) / 3600.0
+    dp = p_last - anchor[1]
+    rate_pct_hr = _clamp(dp / dt_h, 5.0, 250.0)
+    if current_percentage < 85:
+        equiv_rem = (85 - current_percentage) + (100 - 85) * 1.35
+    else:
+        equiv_rem = max(0, 100 - current_percentage)
+    est_sec = (equiv_rem / rate_pct_hr) * 3600.0
+    elapsed_since_tick = max(0.0, ref_now - t_last)
+    max_deduct = min(elapsed_since_tick, (1.0 / rate_pct_hr) * 3600.0 * 0.9)
+    return max(60.0, est_sec - max_deduct)
 
 # 1. Dynamic Qt Bindings Discovery & Compatibility layer
 try:
@@ -128,6 +304,29 @@ class SettingsDialog(QtWidgets.QDialog):
         self.setWindowTitle("Preferences")
         self.setWindowIcon(QtGui.QIcon.fromTheme("input-mouse"))
         self.setMinimumWidth(340)
+
+        self._initial_snapshot = {
+            "charged_threshold": getattr(self.app, "charged_threshold", 95),
+            "warning_threshold": self.app.warning_threshold,
+            "critical_threshold": self.app.critical_threshold,
+            "notify_charged": getattr(self.app, "notify_charged", True),
+            "notify_warning": getattr(self.app, "notify_warning", True),
+            "notify_critical": getattr(self.app, "notify_critical", True),
+            "icon_style": self.app.icon_style,
+            "colored_theme": self.app.colored_theme,
+            "programmatic_style": self.app.programmatic_style,
+            "icon_scale": self.app.icon_scale,
+            "horizontal_layout": self.app.horizontal_layout,
+            "show_text": self.app.show_text,
+            "poll_interval": self.app.poll_interval,
+            "autostart_enabled": self.app.autostart_enabled,
+            "color_normal": self.app.color_normal,
+            "color_warning": self.app.color_warning,
+            "color_critical": self.app.color_critical,
+            "color_charging": self.app.color_charging,
+            "color_empty": getattr(self.app, "color_empty", "#FFFFFF"),
+            "track_opacity": getattr(self.app, "track_opacity", 25),
+        }
         
         layout = QtWidgets.QVBoxLayout(self)
         form = QtWidgets.QFormLayout()
@@ -137,7 +336,7 @@ class SettingsDialog(QtWidgets.QDialog):
         self.charged_spin.setValue(getattr(self.app, "charged_threshold", 95))
         self.charged_spin.setSuffix(" %")
         self.charged_spin.setFixedWidth(72)
-        self.charged_spin.valueChanged.connect(self.validate_thresholds)
+        self.charged_spin.valueChanged.connect(self.on_thresholds_changed)
         
         self.warning_spin = QtWidgets.QSpinBox()
         self.warning_spin.setRange(2, 99)
@@ -151,8 +350,8 @@ class SettingsDialog(QtWidgets.QDialog):
         self.critical_spin.setSuffix(" %")
         self.critical_spin.setFixedWidth(72)
         
-        self.warning_spin.valueChanged.connect(self.validate_thresholds)
-        self.critical_spin.valueChanged.connect(self.validate_thresholds)
+        self.warning_spin.valueChanged.connect(self.on_thresholds_changed)
+        self.critical_spin.valueChanged.connect(self.on_thresholds_changed)
         
         self.layout_combo = QtWidgets.QComboBox()
         self.layout_combo.addItems(["Vertical Layout", "Horizontal Layout"])
@@ -193,12 +392,12 @@ class SettingsDialog(QtWidgets.QDialog):
         self.autostart_check = QtWidgets.QCheckBox("Start on Boot")
         self.autostart_check.setChecked(self.app.autostart_enabled)
         
-        # Connect layout combos for instant visual updates in the system tray
-        self.layout_combo.currentIndexChanged.connect(self.apply_settings)
-        self.source_combo.currentIndexChanged.connect(self.apply_settings)
-        self.theme_combo.currentIndexChanged.connect(self.apply_settings)
-        self.prog_style_combo.currentIndexChanged.connect(self.apply_settings)
-        self.text_check.toggled.connect(self.apply_settings)
+        # Connect layout combos for instant visual previews without persisting until OK
+        self.layout_combo.currentIndexChanged.connect(self.preview_settings)
+        self.source_combo.currentIndexChanged.connect(self.preview_settings)
+        self.theme_combo.currentIndexChanged.connect(self.preview_settings)
+        self.prog_style_combo.currentIndexChanged.connect(self.preview_settings)
+        self.text_check.toggled.connect(self.preview_settings)
         
         self.color_normal_val = self.app.color_normal
         self.color_warning_val = self.app.color_warning
@@ -230,29 +429,26 @@ class SettingsDialog(QtWidgets.QDialog):
         self.icon_scale_spin.setSuffix(" %")
         self.icon_scale_spin.setSingleStep(5)
         self.icon_scale_spin.setFixedWidth(85)
-        self.icon_scale_spin.valueChanged.connect(self.apply_settings)
+        self.icon_scale_spin.valueChanged.connect(self.preview_settings)
 
         self.track_opacity_slider = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
         self.track_opacity_slider.setRange(0, 100)
         self.track_opacity_slider.setValue(getattr(self.app, "track_opacity", 25))
         self.track_opacity_slider.setTickPosition(QtWidgets.QSlider.TickPosition.TicksBelow)
         self.track_opacity_slider.setTickInterval(10)
-        self.track_opacity_slider.valueChanged.connect(self.apply_settings)
+        self.track_opacity_slider.valueChanged.connect(self.preview_settings)
 
         self.notify_charged_check = QtWidgets.QCheckBox("Notify")
         self.notify_charged_check.setToolTip("Show notification when battery reaches full charge threshold")
         self.notify_charged_check.setChecked(getattr(self.app, "notify_charged", True))
-        self.notify_charged_check.toggled.connect(self.apply_settings)
         
         self.notify_warn_check = QtWidgets.QCheckBox("Notify")
         self.notify_warn_check.setToolTip("Show notification when battery drops to warning threshold")
         self.notify_warn_check.setChecked(getattr(self.app, "notify_warning", True))
-        self.notify_warn_check.toggled.connect(self.apply_settings)
         
         self.notify_crit_check = QtWidgets.QCheckBox("Notify")
         self.notify_crit_check.setToolTip("Show notification when battery drops to critical threshold")
         self.notify_crit_check.setChecked(getattr(self.app, "notify_critical", True))
-        self.notify_crit_check.toggled.connect(self.apply_settings)
 
         charged_layout = QtWidgets.QHBoxLayout()
         charged_layout.addWidget(self.charged_spin)
@@ -375,19 +571,30 @@ class SettingsDialog(QtWidgets.QDialog):
             new_hex = color.name().upper()
             setattr(self, attr_name, new_hex)
             self.update_btn_style(btn_target, new_hex)
-            self.apply_settings()
+            self.preview_settings()
 
     def validate_thresholds(self):
         charged_val = self.charged_spin.value()
         warn_val = self.warning_spin.value()
         crit_val = self.critical_spin.value()
         if warn_val >= charged_val:
-            self.warning_spin.setValue(charged_val - 1)
             warn_val = charged_val - 1
+            self.warning_spin.blockSignals(True)
+            self.warning_spin.setValue(warn_val)
+            self.warning_spin.blockSignals(False)
         if crit_val >= warn_val:
+            self.critical_spin.blockSignals(True)
             self.critical_spin.setValue(warn_val - 1)
- 
-    def apply_settings(self):
+            self.critical_spin.blockSignals(False)
+
+    def on_thresholds_changed(self):
+        self.validate_thresholds()
+        self.preview_settings()
+
+    def preview_settings(self):
+        self.apply_settings(persist=False)
+
+    def apply_settings(self, persist=True):
         charged_val = self.charged_spin.value()
         warn_val = self.warning_spin.value()
         crit_val = self.critical_spin.value()
@@ -427,35 +634,45 @@ class SettingsDialog(QtWidgets.QDialog):
         self.app.color_empty = self.color_empty_val
         self.app.track_opacity = self.track_opacity_slider.value()
         
-        self.app.settings.setValue("charged_threshold", charged_val)
-        self.app.settings.setValue("warning_threshold", warn_val)
-        self.app.settings.setValue("critical_threshold", crit_val)
-        self.app.settings.setValue("notify_charged", notify_charged)
-        self.app.settings.setValue("notify_warning", notify_warn)
-        self.app.settings.setValue("notify_critical", notify_crit)
-        self.app.settings.setValue("icon_style", icon_sty)
-        self.app.settings.setValue("colored_theme", theme_idx)
-        self.app.settings.setValue("programmatic_style", prog_sty)
-        self.app.settings.setValue("icon_scale", icon_scale_val)
-        self.app.settings.setValue("horizontal_layout", horiz_layout)
-        self.app.settings.setValue("show_text", show_txt)
-        self.app.settings.setValue("poll_interval", interval_val)
-        self.app.settings.setValue("autostart", autostart)
-        self.app.settings.setValue("color_normal", self.color_normal_val)
-        self.app.settings.setValue("color_warning", self.color_warning_val)
-        self.app.settings.setValue("color_critical", self.color_critical_val)
-        self.app.settings.setValue("color_charging", self.color_charging_val)
-        self.app.settings.setValue("color_empty", self.color_empty_val)
-        self.app.settings.setValue("track_opacity", self.app.track_opacity)
-        
-        self.app.toggle_autostart(autostart)
+        if persist:
+            self.app.settings.setValue("charged_threshold", charged_val)
+            self.app.settings.setValue("warning_threshold", warn_val)
+            self.app.settings.setValue("critical_threshold", crit_val)
+            self.app.settings.setValue("notify_charged", notify_charged)
+            self.app.settings.setValue("notify_warning", notify_warn)
+            self.app.settings.setValue("notify_critical", notify_crit)
+            self.app.settings.setValue("icon_style", icon_sty)
+            self.app.settings.setValue("colored_theme", theme_idx)
+            self.app.settings.setValue("programmatic_style", prog_sty)
+            self.app.settings.setValue("icon_scale", icon_scale_val)
+            self.app.settings.setValue("horizontal_layout", horiz_layout)
+            self.app.settings.setValue("show_text", show_txt)
+            self.app.settings.setValue("poll_interval", interval_val)
+            self.app.settings.setValue("autostart", autostart)
+            self.app.settings.setValue("color_normal", self.color_normal_val)
+            self.app.settings.setValue("color_warning", self.color_warning_val)
+            self.app.settings.setValue("color_critical", self.color_critical_val)
+            self.app.settings.setValue("color_charging", self.color_charging_val)
+            self.app.settings.setValue("color_empty", self.color_empty_val)
+            self.app.settings.setValue("track_opacity", self.app.track_opacity)
+            self.app.toggle_autostart(autostart)
+
         self.app.poll_timer.setInterval(interval_val * 1000)
-        
         self.app.sync_menu_states()
+        self.app.refresh_status_display()
         self.app.update_icon()
 
+    def reject(self):
+        for key, value in self._initial_snapshot.items():
+            setattr(self.app, key, value)
+        self.app.poll_timer.setInterval(self.app.poll_interval * 1000)
+        self.app.sync_menu_states()
+        self.app.refresh_status_display()
+        self.app.update_icon()
+        super().reject()
+
     def save_settings(self):
-        self.apply_settings()
+        self.apply_settings(persist=True)
         self.accept()
 
 
@@ -534,6 +751,7 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
         # State variables
         self.battery_percentage = 0
         self.is_charging = False
+        self.status_code = 0
         self.query_success = False
         self.device_name = "Logitech Device"
         self.error_details = "Initializing..."
@@ -545,6 +763,7 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
         self.is_debouncing = False
         self.debounce_target_percentage = 0
         self.debounce_target_charging = False
+        self.debounce_target_status_code = 0
         
         # Thread worker setup
         self.worker = None
@@ -552,15 +771,27 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
         # History and smart estimator setup
         try:
             self.battery_history = json.loads(self.settings.value("battery_history", "[]"))
+            if not isinstance(self.battery_history, list):
+                self.battery_history = []
         except Exception:
             self.battery_history = []
-        
-        self.learned_drain_rate = self.settings.value("learned_drain_rate", 0.83, type=float)
-        self.cycle_active_seconds = self.settings.value("cycle_active_seconds", 0.0, type=float)
+
+        now = time.time()
+        saved_rate = self.settings.value("learned_drain_rate", DEFAULT_DRAIN_RATE, type=float)
+        self.learned_drain_rate = _clamp(saved_rate, MIN_DRAIN_RATE, MAX_DRAIN_RATE)
+        self.cycle_active_seconds = max(0.0, self.settings.value("cycle_active_seconds", 0.0, type=float))
         self.cycle_start_percent = self.settings.value("cycle_start_percent", 100, type=int)
-        self.last_poll_time = time.time()
-        self.charge_start_percent = None
-        
+
+        saved_poll_time = self.settings.value("last_poll_time", 0.0, type=float)
+        self.last_poll_time = saved_poll_time if 0.0 < saved_poll_time <= now else now
+
+        saved_chg_time = self.settings.value("charge_start_time", 0.0, type=float)
+        self.charge_start_time = saved_chg_time if 0.0 < saved_chg_time <= now else 0.0
+
+        saved_chg_pct = self.settings.value("charge_start_percent", -1, type=int)
+        self.charge_start_percent = saved_chg_pct if 0 <= saved_chg_pct <= 100 else None
+        self.charge_samples = []
+
         # Notification alert latch states (prevent repeat notification spam)
         self._alerted_critical = False
         self._alerted_warning = False
@@ -568,6 +799,7 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
         
         # Initialize UI Components
         self.init_tray()
+        self.aboutToQuit.connect(self.save_runtime_state)
         
         # Polling Timer Setup
         self.poll_timer = QtCore.QTimer(self)
@@ -761,6 +993,10 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
             self.start_query()
 
     def show_preferences(self):
+        if getattr(self, "dialog", None) is not None and self.dialog.isVisible():
+            self.dialog.raise_()
+            self.dialog.activateWindow()
+            return
         self.dialog = SettingsDialog(app_instance=self)
         self.dialog.show()
         self.dialog.raise_()
@@ -783,6 +1019,7 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
         if result.get("success", False):
             new_percentage = result.get("percentage", 0)
             new_charging = (result.get("status") == "charging")
+            new_status_code = result.get("status_code", 1 if new_charging else 0)
             
             self.query_success = True
             self.error_details = ""
@@ -797,18 +1034,19 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
                     self.is_debouncing = True
                     self.debounce_target_percentage = new_percentage
                     self.debounce_target_charging = new_charging
+                    self.debounce_target_status_code = new_status_code
                     # Single shot 2 seconds timer to confirm
                     QtCore.QTimer.singleShot(2000, self.confirm_debounce)
                     return
                 else:
                     self.is_debouncing = False
                     if new_percentage == self.debounce_target_percentage and new_charging == self.debounce_target_charging:
-                        self.apply_battery_data(new_percentage, new_charging)
+                        self.apply_battery_data(new_percentage, new_charging, status_code=new_status_code)
                     else:
                         return
             else:
                 self.is_debouncing = False
-                self.apply_battery_data(new_percentage, new_charging)
+                self.apply_battery_data(new_percentage, new_charging, status_code=new_status_code)
         else:
             self.is_debouncing = False
             self.query_success = False
@@ -816,7 +1054,33 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
             
             # Keep previous battery values, but set charging state to False (since it is asleep)
             self.is_charging = False
+            self.status_code = 0
+            self.refresh_status_display()
             
+        self.update_icon()
+
+    def confirm_debounce(self):
+        self.start_query()
+
+    def apply_battery_data(self, percentage, is_charging, status_code=0):
+        self.battery_percentage = percentage
+        self.is_charging = is_charging
+        self.status_code = status_code
+
+        self.update_battery_history(percentage, is_charging, status_code=status_code)
+        self.has_valid_data = True
+        self.refresh_status_display()
+
+        # Trigger desktop notifications if threshold crossed
+        self.check_notifications(percentage, is_charging)
+
+        # Save historical values
+        self.last_percentage = percentage
+        self.last_charging = is_charging
+
+    def refresh_status_display(self):
+        """Update tray menu rows and tooltip to match current battery state and thresholds."""
+        if not self.query_success:
             self.header_action.setText("Logitech Device")
             last_seen_pct = self.battery_percentage if self.has_valid_data else 0
             bar = self.make_battery_bar(last_seen_pct)
@@ -828,87 +1092,90 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
                 self.state_action.setVisible(False)
             if hasattr(self, 'time_on_battery_action'):
                 if self.has_valid_data and self.last_charged_time > 0.0:
-                    elapsed = time.time() - self.last_charged_time
+                    elapsed = max(0.0, time.time() - self.last_charged_time)
                     time_str = self.format_duration(elapsed)
                     self.time_on_battery_action.setText(f"Runtime: {time_str}")
                 else:
                     self.time_on_battery_action.setText("Runtime: Unknown")
             self.tray_icon.setToolTip(f"Logitech Battery Monitor\n{self.error_details}")
-            
-        self.update_icon()
+            return
 
-    def confirm_debounce(self):
-        self.start_query()
+        if not self.has_valid_data:
+            return
 
-    def apply_battery_data(self, percentage, is_charging):
-        self.battery_percentage = percentage
-        self.is_charging = is_charging
-        
-        # Update charge timestamp and full cycle state if conditions met
-        charged_thresh = getattr(self, "charged_threshold", 95)
-        if (is_charging and percentage >= charged_thresh) or (self.last_charged_time == 0.0 and percentage >= charged_thresh):
-            self.last_charged_time = time.time()
-            self.settings.setValue("last_charged_time", self.last_charged_time)
-            self.cycle_active_seconds = 0.0
-            self.cycle_start_percent = percentage
-            self.settings.setValue("cycle_active_seconds", 0.0)
-            self.settings.setValue("cycle_start_percent", percentage)
-            
-        self.update_battery_history(percentage, is_charging)
-        estimate = self.estimate_hours_left(percentage)
+        percentage = self.battery_percentage
+        is_charging = self.is_charging
         bar = self.make_battery_bar(percentage, is_charging=is_charging)
-        
-        status_text = f"{self.battery_percentage}% [{bar}]"
-            
         self.header_action.setText(self.device_name or "Logitech Device")
-        self.status_action.setText(status_text)
+        self.status_action.setText(f"{percentage}% [{bar}]")
         self.status_action.setIcon(self.get_battery_status_icon(percentage, is_charging))
-        
+
+        if is_charging:
+            state_label = CHARGING_STATUS_LABELS.get(self.status_code, "Charging")
+            if hasattr(self, 'state_action'):
+                self.state_action.setText(state_label)
+                self.state_action.setIcon(QtGui.QIcon.fromTheme("battery-charging", QtGui.QIcon.fromTheme("weather-storm")))
+                self.state_action.setVisible(True)
+
+            charge_sec = estimate_charge_seconds_left(self.charge_samples, percentage, self.status_code)
+            charge_est_suffix = ""
+            if hasattr(self, 'time_left_action'):
+                if charge_sec is not None:
+                    charge_str = self.format_duration(charge_sec, round_for_estimate=True)
+                    self.time_left_action.setText(f"~{charge_str} to full est.")
+                    self.time_left_action.setVisible(True)
+                    charge_est_suffix = f" (~{charge_str} to full est.)"
+                else:
+                    self.time_left_action.setVisible(False)
+
+            if self.charge_start_time > 0.0:
+                chg_elapsed = max(0.0, time.time() - self.charge_start_time)
+                on_batt_text = f"On Charger: {self.format_duration(chg_elapsed)}"
+            else:
+                on_batt_text = "On Charger: 0s"
+
+            if hasattr(self, 'time_on_battery_action'):
+                self.time_on_battery_action.setText(on_batt_text)
+                self.time_on_battery_action.setIcon(QtGui.QIcon.fromTheme("document-open-recent", QtGui.QIcon.fromTheme("preferences-system-time")))
+
+            self.tray_icon.setToolTip(
+                f"{self.device_name}\nCharge: {percentage}% ({state_label}{charge_est_suffix})\n{on_batt_text}"
+            )
+            return
+
+        if hasattr(self, 'state_action'):
+            self.state_action.setVisible(False)
+
+        estimate = self.estimate_hours_left(percentage)
+        rate_val, _ = estimate_discharge_rate(
+            self.battery_history,
+            percentage,
+            self.cycle_active_seconds,
+            self.cycle_start_percent,
+            self.learned_drain_rate,
+        )
         clean_estimate = estimate.strip().strip("()")
         if hasattr(self, 'time_left_action'):
-            if clean_estimate and not self.is_charging:
+            if clean_estimate:
                 self.time_left_action.setText(clean_estimate)
                 self.time_left_action.setVisible(True)
-            elif self.is_charging:
-                self.time_left_action.setVisible(False)
             else:
                 self.time_left_action.setText("Estimating time left...")
                 self.time_left_action.setVisible(True)
-        
-        if hasattr(self, 'state_action'):
-            if self.is_charging:
-                self.state_action.setText("Charging")
-                self.state_action.setIcon(QtGui.QIcon.fromTheme("battery-charging", QtGui.QIcon.fromTheme("weather-storm")))
-                self.state_action.setVisible(True)
-            else:
-                self.state_action.setVisible(False)
-        
-        # Calculate and format elapsed time on battery
+
         if self.last_charged_time > 0.0:
-            elapsed = time.time() - self.last_charged_time
-            time_str = self.format_duration(elapsed)
-            if self.is_charging:
-                on_batt_text = f"On Charger: {time_str}"
-            else:
-                on_batt_text = f"Runtime: {time_str}"
-            charged_text = on_batt_text
+            elapsed = max(0.0, time.time() - self.last_charged_time)
+            on_batt_text = f"Runtime: {self.format_duration(elapsed)}"
         else:
             on_batt_text = "Runtime: Unknown"
-            charged_text = "Runtime: Unknown"
-            
+
         if hasattr(self, 'time_on_battery_action'):
             self.time_on_battery_action.setText(on_batt_text)
             self.time_on_battery_action.setIcon(QtGui.QIcon.fromTheme("document-open-recent", QtGui.QIcon.fromTheme("preferences-system-time")))
-            
-        self.tray_icon.setToolTip(f"{self.device_name}\nCharge: {self.battery_percentage}%{estimate}\n{charged_text}")
-        
-        # Trigger desktop notifications if threshold crossed
-        self.check_notifications(percentage, is_charging)
-        
-        # Save historical values
-        self.last_percentage = percentage
-        self.last_charging = is_charging
-        self.has_valid_data = True
+
+        self.tray_icon.setToolTip(
+            f"{self.device_name}\nCharge: {percentage}%{estimate}\n{on_batt_text}\nDrain Rate: ~{rate_val:.2f}%/hr"
+        )
 
     def check_notifications(self, percentage, is_charging):
         dev_name = self.device_name or "Logitech Device"
@@ -966,190 +1233,179 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
                 self._alerted_critical = False
                 self._alerted_warning = False
 
-    def update_battery_history(self, percentage, is_charging):
+    def _persist_cycle_state(self):
+        """Persist discharge cycle, history, and active charge timestamps."""
+        self.settings.setValue("battery_history", json.dumps(self.battery_history))
+        self.settings.setValue("cycle_active_seconds", self.cycle_active_seconds)
+        self.settings.setValue("cycle_start_percent", self.cycle_start_percent)
+        self.settings.setValue("last_poll_time", self.last_poll_time)
+        self.settings.setValue("last_charged_time", self.last_charged_time)
+        self.settings.setValue("charge_start_time", self.charge_start_time)
+        self.settings.setValue(
+            "charge_start_percent",
+            self.charge_start_percent if self.charge_start_percent is not None else -1,
+        )
+
+    def save_runtime_state(self):
+        """Flush runtime tracking state cleanly on application exit."""
+        self._persist_cycle_state()
+        self.settings.setValue("learned_drain_rate", self.learned_drain_rate)
+        self.settings.sync()
+
+    def _reset_discharge_cycle(self, now, percentage, reset_runtime=False):
+        """Reset discharge cycle tracking to start fresh from percentage."""
+        if reset_runtime:
+            self.last_charged_time = now
+        self.cycle_active_seconds = 0.0
+        self.cycle_start_percent = percentage
+        self.battery_history = [{"time": now, "active_seconds": 0.0, "percent": percentage}]
+        self._persist_cycle_state()
+
+    def update_battery_history(self, percentage, is_charging, status_code=0):
         now = time.time()
         poll_gap = now - getattr(self, "last_poll_time", now)
         self.last_poll_time = now
         max_normal_gap = max(self.poll_interval * 4, 300)
+        charged_thresh = getattr(self, "charged_threshold", 95)
+
+        if self.last_charged_time == 0.0 and percentage >= charged_thresh and not is_charging:
+            self._reset_discharge_cycle(now, percentage, reset_runtime=True)
+            return
 
         # Handle charging state without prematurely wiping history on brief plug-ins
         if is_charging:
-            if self.charge_start_percent is None:
+            if self.charge_start_percent is None or self.charge_start_time <= 0.0:
                 self.charge_start_percent = percentage
+                self.charge_start_time = now
+                self.charge_samples = [(now, percentage)]
+                self.settings.setValue("charge_start_time", self.charge_start_time)
+                self.settings.setValue("charge_start_percent", self.charge_start_percent)
+            elif not self.charge_samples or percentage > self.charge_samples[-1][1]:
+                self.charge_samples.append((now, percentage))
+                if len(self.charge_samples) > 120:
+                    self.charge_samples.pop(0)
 
-            charged_thresh = getattr(self, "charged_threshold", 95)
-            # Only reset if reached full charge threshold or gained >= 3%
+            # Reset discharge cycle once full threshold or +3% gain is reached
             if percentage >= charged_thresh or (percentage >= self.charge_start_percent + 3):
-                if self.battery_history:
-                    self.battery_history = []
-                    self.settings.setValue("battery_history", "[]")
+                self.battery_history = []
                 self.cycle_active_seconds = 0.0
                 self.cycle_start_percent = percentage
-                self.settings.setValue("cycle_active_seconds", 0.0)
-                self.settings.setValue("cycle_start_percent", percentage)
+                if percentage >= charged_thresh:
+                    self.last_charged_time = now
+                self._persist_cycle_state()
+            else:
+                self.settings.setValue("last_poll_time", self.last_poll_time)
             return
 
-        # If user just unplugged:
+        # Handle transition off charger
         if self.charge_start_percent is not None:
-            charged_thresh = getattr(self, "charged_threshold", 95)
-            if percentage >= charged_thresh or percentage >= (self.charge_start_percent + 3):
-                # Substantial charging took place before unplugging
-                self.last_charged_time = now
-                self.settings.setValue("last_charged_time", self.last_charged_time)
-                self.cycle_active_seconds = 0.0
-                self.cycle_start_percent = percentage
-                self.battery_history = [{"time": now, "active_seconds": 0.0, "percent": percentage}]
-                self.settings.setValue("battery_history", json.dumps(self.battery_history))
-                self.settings.setValue("cycle_active_seconds", 0.0)
-                self.settings.setValue("cycle_start_percent", percentage)
+            substantial_charge = (percentage >= charged_thresh) or (percentage >= self.charge_start_percent + 3)
             self.charge_start_percent = None
+            self.charge_start_time = 0.0
+            self.charge_samples = []
+            if substantial_charge:
+                self._reset_discharge_cycle(now, percentage, reset_runtime=True)
+                return
+            self.settings.setValue("charge_start_time", 0.0)
+            self.settings.setValue("charge_start_percent", -1)
 
         # Accumulate active discharge time
         if 0 < poll_gap <= max_normal_gap:
             self.cycle_active_seconds += poll_gap
             self.settings.setValue("cycle_active_seconds", self.cycle_active_seconds)
+            self.settings.setValue("last_poll_time", self.last_poll_time)
         elif poll_gap > max_normal_gap and self.battery_history:
             # Handle period where app was closed, system was suspended, or mouse was offline.
-            # If the battery dropped during this gap, credit equivalent active discharge time
-            # so the drop isn't counted against zero active seconds (which causes rate spikes).
+            # Credit equivalent active discharge time when battery dropped across the gap.
             last_recorded_pct = self.battery_history[-1].get("percent", percentage)
             gap_drop = last_recorded_pct - percentage
             if gap_drop > 0:
-                learned_rate = getattr(self, "learned_drain_rate", 0.50)
-                # Estimate active usage that caused this drop, capped at actual wall-clock elapsed time
-                equiv_active_sec = (gap_drop / max(0.25, learned_rate)) * 3600.0
+                learned_rate = _clamp(getattr(self, "learned_drain_rate", DEFAULT_DRAIN_RATE), MIN_DRAIN_RATE, MAX_DRAIN_RATE)
+                equiv_active_sec = (gap_drop / learned_rate) * 3600.0
                 credited_sec = min(float(poll_gap), equiv_active_sec)
                 self.cycle_active_seconds += credited_sec
                 self.settings.setValue("cycle_active_seconds", self.cycle_active_seconds)
+            self.settings.setValue("last_poll_time", self.last_poll_time)
+        else:
+            self.settings.setValue("last_poll_time", self.last_poll_time)
 
-        # If history is empty, initialize it
+        # If history is empty, initialize starting from actual observed percentage
         if not self.battery_history:
-            self.battery_history = [{"time": now, "active_seconds": self.cycle_active_seconds, "percent": percentage}]
-            self.settings.setValue("battery_history", json.dumps(self.battery_history))
+            self._reset_discharge_cycle(now, percentage, reset_runtime=(self.last_charged_time == 0.0 and percentage >= charged_thresh))
             return
 
         last_point = self.battery_history[-1]
-        charged_thresh = getattr(self, "charged_threshold", 95)
+        last_pct = last_point.get("percent", percentage)
 
-        # Full charge threshold reset
-        if percentage >= charged_thresh and (last_point.get("percent", 0) < charged_thresh or any(p.get("percent", 0) < charged_thresh for p in self.battery_history)):
-            self.last_charged_time = now
-            self.settings.setValue("last_charged_time", self.last_charged_time)
-            self.cycle_active_seconds = 0.0
-            self.cycle_start_percent = percentage
-            self.battery_history = [{"time": now, "active_seconds": 0.0, "percent": percentage}]
-            self.settings.setValue("battery_history", json.dumps(self.battery_history))
-            self.settings.setValue("cycle_active_seconds", 0.0)
-            self.settings.setValue("cycle_start_percent", percentage)
+        # Reset if battery rose substantially offline (to >= charged_thresh by +5%, or >= +15% jump)
+        # Avoid resetting on small +1% to +4% open-circuit voltage rebound around charged_threshold
+        if (percentage >= charged_thresh and percentage >= last_pct + 5) or (percentage >= last_pct + 15):
+            self._reset_discharge_cycle(now, percentage, reset_runtime=True)
             return
 
-        # If battery percentage increased by >= 15% while unplugged (e.g. substantial charge or battery swap)
-        # Avoid resetting on small +1% to +5% open-circuit voltage rebound during PC off/idle
-        if percentage >= last_point.get("percent", 0) + 15:
-            self.cycle_active_seconds = 0.0
-            self.cycle_start_percent = percentage
-            self.battery_history = [{"time": now, "active_seconds": 0.0, "percent": percentage}]
-            self.settings.setValue("battery_history", json.dumps(self.battery_history))
-            self.settings.setValue("cycle_active_seconds", 0.0)
-            self.settings.setValue("cycle_start_percent", percentage)
-            return
-
-        # If percentage dropped, record the drop point with active_seconds
-        if percentage < last_point.get("percent", 0):
+        # Record downward transitions and gently update learned drain rate once per step
+        if percentage < last_pct:
             entry = {
                 "time": now,
                 "active_seconds": self.cycle_active_seconds,
                 "percent": percentage
             }
             self.battery_history.append(entry)
-            if len(self.battery_history) > 15:
+            if len(self.battery_history) > MAX_HISTORY_ENTRIES:
                 self.battery_history.pop(0)
             self.settings.setValue("battery_history", json.dumps(self.battery_history))
 
-    def format_duration(self, seconds):
-        if seconds < 0:
-            seconds = 0
+            eff_rate, can_learn = estimate_discharge_rate(
+                self.battery_history,
+                percentage,
+                self.cycle_active_seconds,
+                self.cycle_start_percent,
+                self.learned_drain_rate,
+            )
+            if can_learn:
+                current_learned = _clamp(getattr(self, "learned_drain_rate", DEFAULT_DRAIN_RATE), MIN_DRAIN_RATE, MAX_DRAIN_RATE)
+                self.learned_drain_rate = 0.95 * current_learned + 0.05 * eff_rate
+                self.settings.setValue("learned_drain_rate", self.learned_drain_rate)
+
+    def format_duration(self, seconds, round_for_estimate=False):
+        """Format duration cleanly for runtime counters or multi-day estimates."""
+        seconds = max(seconds, 0)
+        if round_for_estimate and seconds >= 86400:
+            total_hours = round(seconds / 3600.0)
+            days = total_hours // 24
+            hours = total_hours % 24
+            return f"{days}d {hours}h"
+        if round_for_estimate and seconds >= 60:
+            seconds = round(seconds / 60.0) * 60.0
+
         days = int(seconds // 86400)
         hours = int((seconds % 86400) // 3600)
         minutes = int((seconds % 3600) // 60)
-        
+
+        if days == 0 and hours == 0 and minutes == 0:
+            return f"{int(seconds)}s"
         parts = []
         if days > 0:
             parts.append(f"{days}d")
         if hours > 0 or days > 0:
             parts.append(f"{hours}h")
-        if days == 0 and hours == 0 and minutes == 0:
-            return f"{int(seconds)}s"
-        parts.append(f"{minutes}m")
+        if minutes > 0 or days == 0:
+            parts.append(f"{minutes}m")
         return " ".join(parts)
 
     def estimate_hours_left(self, current_percentage):
         if self.is_charging:
             return ""
 
-        macro_rate = None
-        window_rate = None
-        
-        # 1. Macro rate from cycle start (e.g. from 95% down to current percentage)
-        cycle_start = getattr(self, "cycle_start_percent", 100)
-        cycle_active_sec = getattr(self, "cycle_active_seconds", 0.0)
-        cycle_drop = cycle_start - current_percentage
-        
-        # Require at least 5% drop AND at least 3 hours (10800s) of active tracking
-        if cycle_drop >= 5 and cycle_active_sec >= 10800:
-            hours_cycle = cycle_active_sec / 3600.0
-            rate = cycle_drop / hours_cycle
-            # Realistic mouse active drain rate (0.25% to 1.5% / hr)
-            if 0.25 <= rate <= 1.5:
-                macro_rate = rate
-
-        # 2. Multi-hour window rate across battery_history
-        # Avoid calculating rates on single 1% steps. Instead, evaluate candidate
-        # baselines in history spanning >= 3% drop and >= 2.5 hours (9000s) of active tracking.
-        if len(self.battery_history) >= 2:
-            newest = self.battery_history[-1]
-            a_curr = newest.get("active_seconds", 0.0)
-            p_curr = newest.get("percent", 0)
-            
-            valid_rates = []
-            for candidate in self.battery_history[:-1]:
-                a_prev = candidate.get("active_seconds", 0.0)
-                p_prev = candidate.get("percent", 0)
-                delta_p = p_prev - p_curr
-                delta_a = a_curr - a_prev
-                
-                # Require >= 3% drop, >= 9000s active tracking, and plausible discharge pacing
-                if delta_p >= 3 and delta_a >= 9000 and (delta_a / delta_p) >= 1200:
-                    r = delta_p / (delta_a / 3600.0)
-                    if 0.25 <= r <= 1.5:
-                        valid_rates.append(r)
-            
-            if valid_rates:
-                # Use median candidate rate to resist transient sag or burst usage
-                valid_rates.sort()
-                window_rate = valid_rates[len(valid_rates) // 2]
-
-        # 3. Blend window rate, macro rate, or fall back to learned baseline
-        if macro_rate is not None and window_rate is not None:
-            effective_rate = 0.5 * macro_rate + 0.5 * window_rate
-        elif window_rate is not None:
-            effective_rate = window_rate
-        elif macro_rate is not None:
-            effective_rate = macro_rate
-        else:
-            effective_rate = getattr(self, "learned_drain_rate", 0.48)
-
-        # Clamp rate within practical wireless mouse hardware limits (0.25% to 1.5% / hr)
-        effective_rate = max(0.25, min(1.5, effective_rate))
-
-        # Only update learned drain rate if we had a genuine multi-hour observation
-        if macro_rate is not None or window_rate is not None:
-            current_learned = getattr(self, "learned_drain_rate", 0.48)
-            self.learned_drain_rate = 0.95 * current_learned + 0.05 * effective_rate
-            self.settings.setValue("learned_drain_rate", self.learned_drain_rate)
-
-        hours = current_percentage / effective_rate
-        time_str = self.format_duration(hours * 3600)
+        effective_rate, _ = estimate_discharge_rate(
+            self.battery_history,
+            current_percentage,
+            getattr(self, "cycle_active_seconds", 0.0),
+            getattr(self, "cycle_start_percent", current_percentage),
+            getattr(self, "learned_drain_rate", DEFAULT_DRAIN_RATE),
+        )
+        hours = max(0, current_percentage) / effective_rate
+        time_str = self.format_duration(hours * 3600.0, round_for_estimate=True)
         return f" (~{time_str} left est.)"
 
     def update_icon(self):
@@ -1445,26 +1701,28 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
             painter.translate(-size / 2.0, -size / 2.0)
             
         renderer.render(painter)
-        
-        if not is_horizontal:
-            painter.resetTransform()
+        painter.resetTransform()
             
         if show_text and self.has_valid_data and not self.is_charging:
-            painter.setRenderHint(QtGui.QPainter.Antialiasing)
-            painter.setRenderHint(QtGui.QPainter.TextAntialiasing)
+            AntialiasingHint = getattr(QtGui.QPainter.RenderHint, 'Antialiasing', getattr(QtGui.QPainter, 'Antialiasing', 1))
+            TextAntialiasingHint = getattr(QtGui.QPainter.RenderHint, 'TextAntialiasing', getattr(QtGui.QPainter, 'TextAntialiasing', 2))
+            FontWeightBold = getattr(QtGui.QFont.Weight, 'Bold', getattr(QtGui.QFont, 'Bold', 75))
+
+            painter.setRenderHint(AntialiasingHint)
+            painter.setRenderHint(TextAntialiasingHint)
             
-            font = QtGui.QFont("Sans Serif", max(6, int(9 * scale)), QtGui.QFont.Bold)
+            font = QtGui.QFont("Sans Serif", max(6, round(9 * zoom_scale)), FontWeightBold)
             painter.setFont(font)
             
             text = str(self.battery_percentage)
-            rect = pixmap.rect()
+            rect = QtCore.QRectF(pixmap.rect())
             
             bg_color = QtGui.QColor("#FFFFFF")
             painter.setPen(bg_color)
-            for dx in [-1, 0, 1]:
-                for dy in [-1, 0, 1]:
-                    if dx != 0 or dy != 0:
-                        painter.drawText(rect.translated(dx * scale, dy * scale), QtAlignHCenter | QtAlignVCenter, text)
+            for dx in (-1.0, 0.0, 1.0):
+                for dy in (-1.0, 0.0, 1.0):
+                    if dx != 0.0 or dy != 0.0:
+                        painter.drawText(rect.translated(dx * zoom_scale, dy * zoom_scale), QtAlignHCenter | QtAlignVCenter, text)
                         
             painter.setPen(QtGui.QColor("#2C3E50"))
             painter.drawText(rect, QtAlignHCenter | QtAlignVCenter, text)

@@ -1,9 +1,15 @@
-import os
-import sys
 import json
+import os
+import select
 import time
 
+
+# HID++ 2.0 link-level errors indicating the target device index is offline/unknown
+_OFFLINE_HIDPP20_ERRORS = {0x08, 0x09, 0x0A}
+
+
 def get_logitech_hidraw_devices():
+    """Return Logitech hidraw devices, prioritizing dedicated mouse/keyboard nodes."""
     devices = []
     for entry in sorted(os.listdir('/sys/class/hidraw/')):
         path = f"/sys/class/hidraw/{entry}/device"
@@ -13,7 +19,7 @@ def get_logitech_hidraw_devices():
         try:
             with open(uevent_path, 'r') as f:
                 content = f.read()
-            
+
             vendor = None
             product = None
             name = ""
@@ -25,7 +31,7 @@ def get_logitech_hidraw_devices():
                         product = parts[2].strip().lower().lstrip('0')
                 elif line.startswith('HID_NAME='):
                     name = line.split('=')[1]
-            
+
             if vendor == '46d':
                 devices.append({
                     'dev_path': f"/dev/{entry}",
@@ -39,124 +45,129 @@ def get_logitech_hidraw_devices():
     devices.sort(key=lambda d: 1 if 'receiver' in d['name'].lower() else 0)
     return devices
 
-def query_feature_index(fd, device_idx, feature_id, sw_id=0x01):
-    expected_fn_sw = (0x0 << 4) | (sw_id & 0x0f)
-    cmd = bytearray([0x10, device_idx, 0x00, expected_fn_sw, (feature_id >> 8) & 0xff, feature_id & 0xff, 0x00])
+
+def _flush_fd(fd):
+    """Drain any pending unread HID reports from fd."""
+    try:
+        while os.read(fd, 64):
+            pass
+    except Exception:
+        pass
+
+
+def _send_and_wait_hidpp(fd, cmd, device_idx, expected_feat_idx, expected_fn_sw, timeout_sec=0.25):
+    """Write a short HID++ request and wait via select() for a matching response or error.
+
+    Returns (data, is_offline_error). data is None on timeout or error.
+    """
     try:
         os.write(fd, cmd)
     except Exception:
-        return None
+        return None, True
 
-    for _ in range(25):
-        time.sleep(0.02)
+    deadline = time.monotonic() + timeout_sec
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None, False
         try:
-            data = os.read(fd, 20)
-            if data and (data[0] == 0x10 or data[0] == 0x11):
-                if len(data) >= 5 and data[2] == 0x00 and data[3] == expected_fn_sw:
-                    feat_idx = data[4]
-                    return feat_idx if feat_idx > 0 else None
+            readable, _, _ = select.select([fd], [], [], remaining)
+        except Exception:
+            return None, False
+        if not readable:
+            return None, False
+
+        try:
+            data = os.read(fd, 64)
         except BlockingIOError:
             continue
         except Exception:
-            break
-    return None
+            return None, True
+
+        if not data or data[0] not in (0x10, 0x11) or len(data) < 5:
+            continue
+        if data[1] != device_idx:
+            continue
+
+        # HID++ 1.0 error frame
+        if data[2] == 0x8F:
+            return None, True
+
+        # HID++ 2.0 error frame
+        if data[2] == 0xFF and len(data) >= 6 and data[3] == expected_feat_idx and data[4] == expected_fn_sw:
+            err_code = data[5]
+            return None, (err_code in _OFFLINE_HIDPP20_ERRORS)
+
+        if data[2] == expected_feat_idx and data[3] == expected_fn_sw:
+            return data, False
+
+
+def _query_feature_index_status(fd, device_idx, feature_id, sw_id=0x01):
+    """Resolve an HID++ 2.0 feature index on device_idx. Returns (feat_idx, is_offline)."""
+    expected_fn_sw = (0x0 << 4) | (sw_id & 0x0f)
+    cmd = bytearray([0x10, device_idx, 0x00, expected_fn_sw, (feature_id >> 8) & 0xff, feature_id & 0xff, 0x00])
+    data, is_offline = _send_and_wait_hidpp(fd, cmd, device_idx, 0x00, expected_fn_sw)
+    if data and len(data) >= 5:
+        feat_idx = data[4]
+        return (feat_idx if feat_idx > 0 else None), is_offline
+    return None, is_offline
+
+
+def query_feature_index(fd, device_idx, feature_id, sw_id=0x01):
+    """Resolve an HID++ 2.0 feature index on device_idx."""
+    feat_idx, _ = _query_feature_index_status(fd, device_idx, feature_id, sw_id=sw_id)
+    return feat_idx
+
+
+def _query_feature_battery(fd, device_idx, feature_id, fn_id, sw_feat, sw_bat, protocol_name):
+    """Query a single HID++ battery feature (0x1004 or 0x1000).
+
+    Returns (result_dict_or_None, should_stop_device_idx).
+    """
+    _flush_fd(fd)
+    feature_idx, is_offline = _query_feature_index_status(fd, device_idx, feature_id, sw_id=sw_feat)
+    if is_offline:
+        return None, True
+    if not feature_idx:
+        return None, False
+
+    expected_fn_sw = ((fn_id & 0x0f) << 4) | (sw_bat & 0x0f)
+    bat_cmd = bytearray([0x10, device_idx, feature_idx, expected_fn_sw, 0x00, 0x00, 0x00])
+    data, bat_offline = _send_and_wait_hidpp(fd, bat_cmd, device_idx, feature_idx, expected_fn_sw)
+    if data and len(data) >= 7:
+        percentage = data[4]
+        status_code = data[6]
+        # 0x00: Discharging, 0x01: Recharging, 0x02: Almost full, 0x03: Full, 0x04: Slow recharge
+        # >= 0x05 indicates invalid battery or thermal/hardware error
+        if 0 <= percentage <= 100 and status_code <= 0x04:
+            is_charging = status_code in (0x01, 0x02, 0x03, 0x04)
+            return {
+                'percentage': percentage,
+                'status_code': status_code,
+                'is_charging': is_charging,
+                'protocol': protocol_name
+            }, True
+    # Do not fall back to 0x1000 if 0x1004 was already identified on this device
+    return None, (bat_offline or feature_id == 0x1004)
+
 
 def query_battery(dev_path, device_idx):
+    """Open dev_path and query Unified Battery (0x1004) then Legacy Battery Status (0x1000)."""
     try:
         fd = os.open(dev_path, os.O_RDWR | os.O_NONBLOCK)
     except Exception:
         return None
 
     try:
-        # Flush read buffer
-        try:
-            while os.read(fd, 20): pass
-        except Exception:
-            pass
-
-        # 1. Try Unified Battery (0x1004) with sw_id=0x01
-        feature_idx = query_feature_index(fd, device_idx, 0x1004, sw_id=0x01)
-        if feature_idx and feature_idx > 0:
-            sw_id = 0x02
-            expected_fn_sw = (0x1 << 4) | (sw_id & 0x0f)
-            bat_cmd = bytearray([0x10, device_idx, feature_idx, expected_fn_sw, 0x00, 0x00, 0x00])
-            try:
-                os.write(fd, bat_cmd)
-            except Exception:
+        for feature_id, fn_id, sw_feat, sw_bat, proto in (
+            (0x1004, 0x1, 0x01, 0x02, 'Unified Battery (0x1004)'),
+            (0x1000, 0x0, 0x03, 0x04, 'Battery Status (0x1000)'),
+        ):
+            res, stop = _query_feature_battery(fd, device_idx, feature_id, fn_id, sw_feat, sw_bat, proto)
+            if res:
+                return res
+            if stop:
                 return None
-
-            for _ in range(25):
-                time.sleep(0.02)
-                try:
-                    data = os.read(fd, 20)
-                    if data and (data[0] == 0x10 or data[0] == 0x11):
-                        if len(data) >= 7 and data[2] == feature_idx and data[3] == expected_fn_sw:
-                            percentage = data[4]
-                            status_code = data[6]
-                            # In HID++ 0x1004 (Unified Battery):
-                            # 0x00: Discharging
-                            # 0x01: Charging
-                            # 0x02: ChargingNearlyFull
-                            # 0x03: Full (charge complete on charger)
-                            # 0x04: ChargingSlow
-                            # 0x05-0x07: Errors
-                            is_charging = status_code in [0x01, 0x02, 0x03, 0x04]
-                            return {
-                                'percentage': percentage,
-                                'status_code': status_code,
-                                'is_charging': is_charging,
-                                'protocol': 'Unified Battery (0x1004)'
-                            }
-                except BlockingIOError:
-                    continue
-                except Exception:
-                    break
-            # Do not fall back to 0x1000 if 0x1004 was already identified on this device
-            return None
-
-        # 2. Try Fallback: Legacy Battery Status (0x1000) with sw_id=0x03
-        try:
-            while os.read(fd, 20): pass
-        except Exception:
-            pass
-
-        feature_idx = query_feature_index(fd, device_idx, 0x1000, sw_id=0x03)
-        if feature_idx and feature_idx > 0:
-            sw_id = 0x04
-            expected_fn_sw = (0x0 << 4) | (sw_id & 0x0f)
-            bat_cmd = bytearray([0x10, device_idx, feature_idx, expected_fn_sw, 0x00, 0x00, 0x00])
-            try:
-                os.write(fd, bat_cmd)
-            except Exception:
-                return None
-
-            for _ in range(25):
-                time.sleep(0.02)
-                try:
-                    data = os.read(fd, 20)
-                    if data and (data[0] == 0x10 or data[0] == 0x11):
-                        if len(data) >= 7 and data[2] == feature_idx and data[3] == expected_fn_sw:
-                            percentage = data[4]
-                            status_code = data[6]
-                            # In HID++ 0x1000 (Battery Status):
-                            # 0x00: Discharging
-                            # 0x01: Recharging
-                            # 0x02: Almost full
-                            # 0x03: Full
-                            # 0x04: Slow recharge
-                            # 0x05: Invalid battery
-                            is_charging = status_code in [0x01, 0x02, 0x03, 0x04]
-                            return {
-                                'percentage': percentage,
-                                'status_code': status_code,
-                                'is_charging': is_charging,
-                                'protocol': 'Battery Status (0x1000)'
-                            }
-                except BlockingIOError:
-                    continue
-                except Exception:
-                    break
-
     finally:
         os.close(fd)
     return None

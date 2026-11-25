@@ -1,6 +1,6 @@
 # Logitech Battery Monitor System Tray
 
-[![Version](https://img.shields.io/badge/version-1.1.5-blue?style=for-the-badge)](https://github.com/PlasmaDrifter/logitech-battery-tray)
+[![Version](https://img.shields.io/badge/version-1.1.6-blue?style=for-the-badge)](https://github.com/PlasmaDrifter/logitech-battery-tray)
 [![Python 3.8+](https://img.shields.io/badge/Python-3.8+-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
 [![PySide6](https://img.shields.io/badge/GUI-PySide6%2FPyQt5-41CD52?style=for-the-badge&logo=qt&logoColor=white)](https://pypi.org/project/PySide6/)
 [![Linux](https://img.shields.io/badge/Platform-Linux%20%2F%20KDE%20Plasma-FCC624?style=for-the-badge&logo=linux&logoColor=black)](https://kde.org/plasma-desktop/)
@@ -38,8 +38,8 @@ A lightweight, feature-rich system tray battery monitor for Logitech wireless mi
 - **Configurable Desktop Notifications**: Native desktop notifications when crossing **Critical**, **Warning**, and **Full Charge** thresholds, each with an independent enable/disable toggle.
 - **Smart Notification Latching**: Anti-spam latching alerts only once per threshold crossing and resets automatically when battery state changes.
 - **Configurable Full Charge Threshold**: User-adjustable threshold (80%–100%) to reset the runtime clock and discharge cycle estimator without waiting for 100% trickle charging.
-- **Hours-Remaining Estimator**: Adaptive drain-rate algorithm with suspend/shutdown interval filtering and moving average smoothing.
-- **Last Charge Timestamp Tracking**: Real-time counter of total runtime elapsed since the last full charge.
+- **Time-Remaining & Charge ETA Estimator**: Exponentially time-weighted multi-scale drain regression (adapting across RGB/load shifts and day/night idle cycles without diurnal swings), gap compensation across restarts, and charging time-to-full estimation.
+- **Runtime & On-Charger Tracking**: Real-time counters for elapsed battery runtime since last full charge and active time connected to a charger.
 - **6 Programmatic Vector Styles**:
   - **Solid Continuous**
   - **Segmented (3 Blocks)**
@@ -164,9 +164,9 @@ Launch the application using any of the following methods:
 ### System Tray Right-Click Menu
 - **Logitech Device**: Connected device model name.
 - **Battery Status & Progress Bar**: Live battery percentage, condition-colored progress bar, and status icon.
-- **Estimated Time Left**: Remaining hours estimate calculated from recent discharge rate.
-- **Charging State**: Visual indicator displayed when device is connected to a charger.
-- **Runtime Tracker**: Elapsed active time since reaching the full charge threshold (or time on charger).
+- **Estimated Time Left**: Remaining hours estimate calculated from recent discharge rate (or estimated time to full while charging).
+- **Charging State**: Detailed charging indicator (`Charging`, `Charging (Almost Full)`, `Fully Charged`, `Charging (Slow)`) displayed when connected to a charger.
+- **Runtime Tracker**: Elapsed time since reaching the full charge threshold (or elapsed time on charger while charging).
 - **Refresh Now**: Force an immediate battery query.
 - **Polling Interval**: Select background polling frequency (5s, 10s, 30s, 60s).
 - **Start on Boot**: Enable or disable user session autostart.
