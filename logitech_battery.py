@@ -1,14 +1,31 @@
 #!/usr/bin/env python3
-import os
-import sys
 import json
 import math
-import time
+import os
+import re
 import subprocess
+import sys
+import threading
+import time
+from typing import Any
+
+setproctitle: Any = None
 try:
-    import setproctitle
+    import setproctitle as _setproctitle
+    setproctitle = _setproctitle
 except ImportError:
-    setproctitle = None
+    pass
+
+try:
+    import gi
+    gi.require_version("Gio", "2.0")
+    gi.require_version("GLib", "2.0")
+    from gi.repository import Gio, GLib
+    _HAS_GIO_DBUS = True
+except Exception:
+    Gio = None
+    GLib = None
+    _HAS_GIO_DBUS = False
 
 
 __version__ = "1.1.6"
@@ -210,21 +227,29 @@ except ImportError:
             print("Error: PySide6, PyQt6, or PyQt5 is required to run this application.")
             sys.exit(1)
 
-# Alignments cross-compatibility definitions
+# Alignments and painter enum cross-compatibility definitions
 if QtVariant == "PyQt5":
     QtAlignHCenter = QtCore.Qt.AlignHCenter
     QtAlignVCenter = QtCore.Qt.AlignVCenter
-    QtAlignTop = QtCore.Qt.AlignTop
 else:
     QtAlignHCenter = QtCore.Qt.AlignmentFlag.AlignHCenter
     QtAlignVCenter = QtCore.Qt.AlignmentFlag.AlignVCenter
-    QtAlignTop = QtCore.Qt.AlignmentFlag.AlignTop
 
 CE_MenuItem = getattr(QtWidgets.QStyle.ControlElement, 'CE_MenuItem', getattr(QtWidgets.QStyle, 'CE_MenuItem', 14))
 CT_MenuItem = getattr(QtWidgets.QStyle.ContentsType, 'CT_MenuItem', getattr(QtWidgets.QStyle, 'CT_MenuItem', 3))
 PM_SmallIconSize = getattr(QtWidgets.QStyle.PixelMetric, 'PM_SmallIconSize', getattr(QtWidgets.QStyle, 'PM_SmallIconSize', 13))
 PM_MenuHMargin = getattr(QtWidgets.QStyle.PixelMetric, 'PM_MenuHMargin', getattr(QtWidgets.QStyle, 'PM_MenuHMargin', 4))
 State_Selected = getattr(QtWidgets.QStyle.StateFlag, 'State_Selected', getattr(QtWidgets.QStyle, 'State_Selected', 1))
+NoPen = getattr(QtCore.Qt.PenStyle, 'NoPen', getattr(QtCore.Qt, 'NoPen', 0))
+SolidLine = getattr(QtCore.Qt.PenStyle, 'SolidLine', getattr(QtCore.Qt, 'SolidLine', 1))
+NoBrush = getattr(QtCore.Qt.BrushStyle, 'NoBrush', getattr(QtCore.Qt, 'NoBrush', 0))
+RoundCap = getattr(QtCore.Qt.PenCapStyle, 'RoundCap', getattr(QtCore.Qt, 'RoundCap', 0x20))
+RoundJoin = getattr(QtCore.Qt.PenJoinStyle, 'RoundJoin', getattr(QtCore.Qt, 'RoundJoin', 0x40))
+AntialiasingHint = getattr(QtGui.QPainter.RenderHint, 'Antialiasing', getattr(QtGui.QPainter, 'Antialiasing', 1))
+TextAntialiasingHint = getattr(QtGui.QPainter.RenderHint, 'TextAntialiasing', getattr(QtGui.QPainter, 'TextAntialiasing', 2))
+FontWeightBold = getattr(QtGui.QFont.Weight, 'Bold', getattr(QtGui.QFont, 'Bold', 75))
+OpenModeWriteOnly = getattr(QtCore.QIODevice.OpenModeFlag, 'WriteOnly', getattr(QtCore.QIODevice, 'WriteOnly', 2))
+ImageFormatRGBA8888 = getattr(QtGui.QImage.Format, 'Format_RGBA8888', getattr(QtGui.QImage, 'Format_RGBA8888', 17))
 
 class RichMenuStyle(QtWidgets.QProxyStyle):
     def sizeFromContents(self, ct, opt, size, widget=None):
@@ -267,6 +292,551 @@ class RichMenuStyle(QtWidgets.QProxyStyle):
             painter.restore()
             return
         super().drawControl(element, opt, painter, widget)
+
+
+_SNI_XML = """
+<node>
+  <interface name="org.kde.StatusNotifierItem">
+    <property name="Category" type="s" access="read"/>
+    <property name="Id" type="s" access="read"/>
+    <property name="Title" type="s" access="read"/>
+    <property name="Status" type="s" access="read"/>
+    <property name="WindowId" type="u" access="read"/>
+    <property name="ItemIsMenu" type="b" access="read"/>
+    <property name="Menu" type="o" access="read"/>
+    <property name="IconName" type="s" access="read"/>
+    <property name="IconPixmap" type="a(iiay)" access="read"/>
+    <property name="OverlayIconName" type="s" access="read"/>
+    <property name="OverlayIconPixmap" type="a(iiay)" access="read"/>
+    <property name="AttentionIconName" type="s" access="read"/>
+    <property name="AttentionIconPixmap" type="a(iiay)" access="read"/>
+    <property name="AttentionMovieName" type="s" access="read"/>
+    <property name="ToolTip" type="(sa(iiay)ss)" access="read"/>
+    <method name="Activate"><arg type="i" direction="in"/><arg type="i" direction="in"/></method>
+    <method name="SecondaryActivate"><arg type="i" direction="in"/><arg type="i" direction="in"/></method>
+    <method name="ContextMenu"><arg type="i" direction="in"/><arg type="i" direction="in"/></method>
+    <method name="Scroll"><arg type="i" direction="in"/><arg type="s" direction="in"/></method>
+    <method name="ProvideXdgActivationToken"><arg type="s" direction="in"/></method>
+    <signal name="NewTitle"/>
+    <signal name="NewIcon"/>
+    <signal name="NewAttentionIcon"/>
+    <signal name="NewOverlayIcon"/>
+    <signal name="NewToolTip"/>
+    <signal name="NewStatus"><arg type="s"/></signal>
+  </interface>
+</node>
+"""
+
+_DBUSMENU_XML = """
+<node>
+  <interface name="com.canonical.dbusmenu">
+    <property name="Version" type="u" access="read"/>
+    <property name="TextDirection" type="s" access="read"/>
+    <property name="Status" type="s" access="read"/>
+    <property name="IconThemePath" type="as" access="read"/>
+    <method name="GetLayout">
+      <arg type="i" direction="in"/><arg type="i" direction="in"/><arg type="as" direction="in"/>
+      <arg type="u" direction="out"/><arg type="(ia{sv}av)" direction="out"/>
+    </method>
+    <method name="GetGroupProperties">
+      <arg type="ai" direction="in"/><arg type="as" direction="in"/>
+      <arg type="a(ia{sv})" direction="out"/>
+    </method>
+    <method name="GetProperty">
+      <arg type="i" direction="in"/><arg type="s" direction="in"/>
+      <arg type="v" direction="out"/>
+    </method>
+    <method name="Event">
+      <arg type="i" direction="in"/><arg type="s" direction="in"/>
+      <arg type="v" direction="in"/><arg type="u" direction="in"/>
+    </method>
+    <method name="EventGroup">
+      <arg type="a(isvu)" direction="in"/>
+      <arg type="ai" direction="out"/>
+    </method>
+    <method name="AboutToShow">
+      <arg type="i" direction="in"/><arg type="b" direction="out"/>
+    </method>
+    <method name="AboutToShowGroup">
+      <arg type="ai" direction="in"/>
+      <arg type="ai" direction="out"/><arg type="ai" direction="out"/>
+    </method>
+    <signal name="LayoutUpdated"><arg type="u"/><arg type="i"/></signal>
+    <signal name="ItemsPropertiesUpdated">
+      <arg type="a(ia{sv})"/><arg type="a(ias)"/>
+    </signal>
+    <signal name="ItemActivationRequested"><arg type="i"/><arg type="u"/></signal>
+  </interface>
+</node>
+"""
+
+
+def _can_use_native_sni():
+    """Return True if Gio D-Bus and StatusNotifierWatcher are available for native Wayland SNI."""
+    if not _HAS_GIO_DBUS or not sys.platform.startswith("linux"):
+        return False
+    if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+        return False
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        res = bus.call_sync(
+            "org.kde.StatusNotifierWatcher",
+            "/StatusNotifierWatcher",
+            "org.freedesktop.DBus.Properties",
+            "Get",
+            GLib.Variant("(ss)", ("org.kde.StatusNotifierWatcher", "IsStatusNotifierHostRegistered")),
+            GLib.VariantType("(v)"),
+            Gio.DBusCallFlags.NONE,
+            1000,
+            None,
+        )
+        return bool(res.unpack()[0])
+    except Exception:
+        return False
+
+
+def _qicon_to_argb_tuple(icon):
+    """Convert a QIcon into a StatusNotifierItem (width, height, argb32_bytes) tuple."""
+    if icon is None or icon.isNull():
+        return None
+    pix = icon.pixmap(32, 32)
+    if pix.isNull():
+        return None
+    img = pix.toImage().convertToFormat(ImageFormatRGBA8888)
+    ptr = img.constBits()
+    if hasattr(ptr, "asstring"):
+        raw = ptr.asstring(img.sizeInBytes())
+    else:
+        raw = bytes(ptr)
+    argb = bytearray(len(raw))
+    argb[0::4] = raw[3::4]
+    argb[1::4] = raw[0::4]
+    argb[2::4] = raw[1::4]
+    argb[3::4] = raw[2::4]
+    return (img.width(), img.height(), bytes(argb))
+
+
+def _qicon_to_png_bytes(icon):
+    """Convert a QIcon into PNG bytes for com.canonical.dbusmenu icon-data."""
+    if icon is None or icon.isNull():
+        return b""
+    pix = icon.pixmap(22, 22)
+    if pix.isNull():
+        return b""
+    buf = QtCore.QBuffer()
+    buf.open(OpenModeWriteOnly)
+    pix.save(buf, "PNG")
+    return bytes(buf.data())
+
+
+class NativeStatusNotifierTray(QtCore.QObject):
+    """Native D-Bus StatusNotifierItem + DBusMenu tray with ItemIsMenu=True for left-click popups."""
+
+    activated = QtCoreSignal(object)
+    _menu_triggered = QtCoreSignal(int)
+    _about_to_show = QtCoreSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._lock = threading.Lock()
+        self._menu = None
+        self._icon_argb = None
+        self._tooltip = ("Logitech Battery Monitor", "")
+        self._menu_revision = 1
+        self._menu_nodes = {0: ({"children-display": "submenu"}, [])}
+        self._action_map = {}
+        self._action_ids = {}
+        self._next_action_id = 1
+        self._last_layout_structure = None
+        self._last_node_props = {}
+
+        self._bus = None
+        self._loop = None
+        self._thread = None
+        self._sni_reg_id = 0
+        self._menu_reg_id = 0
+
+        self._menu_triggered.connect(self._on_menu_item_triggered)
+        self._about_to_show.connect(self._on_about_to_show)
+
+    def setIcon(self, icon):
+        argb = _qicon_to_argb_tuple(icon)
+        with self._lock:
+            self._icon_argb = argb
+        self._emit_sni_signal("NewIcon")
+
+    def setToolTip(self, text):
+        lines = (text or "").splitlines()
+        title = lines[0] if lines else "Logitech Battery Monitor"
+        body = "\n".join(lines[1:]) if len(lines) > 1 else ""
+        with self._lock:
+            self._tooltip = (title, body)
+        self._emit_sni_signal("NewToolTip")
+
+    def setContextMenu(self, menu):
+        self._menu = menu
+        self.sync_menu()
+
+    def _get_action_id(self, act):
+        """Return a stable, permanent DBusMenu ID for QAction act."""
+        key = id(act)
+        item_id = self._action_ids.get(key)
+        if item_id is None:
+            item_id = self._next_action_id
+            self._next_action_id += 1
+            self._action_ids[key] = item_id
+        return item_id
+
+    def sync_menu(self):
+        """Snapshot QMenu structure on Qt main thread and notify DBusMenu of changes."""
+        if self._menu is None:
+            return
+        nodes = {}
+        action_map = {}
+
+        def build_children(qmenu):
+            child_ids = []
+            for act in qmenu.actions():
+                item_id = self._get_action_id(act)
+                action_map[item_id] = act
+                props = {"visible": bool(act.isVisible())}
+                if act.isSeparator():
+                    props["type"] = "separator"
+                    if act.text():
+                        props["label"] = act.text()
+                else:
+                    props["label"] = act.text()
+                    props["enabled"] = bool(act.isEnabled())
+                    if act.isCheckable():
+                        grp = act.actionGroup()
+                        is_radio = bool(grp is not None and grp.isExclusive())
+                        props["toggle-type"] = "radio" if is_radio else "checkmark"
+                        props["toggle-state"] = 1 if act.isChecked() else 0
+                    png_bytes = _qicon_to_png_bytes(act.icon())
+                    if png_bytes:
+                        props["icon-data"] = png_bytes
+                    sub = act.menu()
+                    if sub is not None:
+                        props["children-display"] = "submenu"
+                        sub_children = build_children(sub)
+                        nodes[item_id] = (props, sub_children)
+                        child_ids.append(item_id)
+                        continue
+                nodes[item_id] = (props, [])
+                child_ids.append(item_id)
+            return child_ids
+
+        root_children = build_children(self._menu)
+        nodes[0] = ({"children-display": "submenu"}, root_children)
+        structure = tuple((k, tuple(v[1])) for k, v in sorted(nodes.items()))
+        node_props = {k: v[0] for k, v in nodes.items()}
+
+        with self._lock:
+            structure_changed = (
+                self._last_layout_structure is not None
+                and structure != self._last_layout_structure
+            )
+            updated_items = []
+            removed_items = []
+            if self._last_layout_structure is not None and not structure_changed:
+                for iid, props in node_props.items():
+                    old_props = self._last_node_props.get(iid, {})
+                    if props != old_props:
+                        changed_p = {k: v for k, v in props.items() if old_props.get(k) != v}
+                        removed_p = [k for k in old_props if k not in props]
+                        if changed_p:
+                            updated_items.append((iid, changed_p))
+                        if removed_p:
+                            removed_items.append((iid, removed_p))
+
+            self._menu_nodes = nodes
+            self._action_map = action_map
+            self._last_layout_structure = structure
+            self._last_node_props = node_props
+            if structure_changed:
+                self._menu_revision += 1
+                rev = self._menu_revision
+            else:
+                rev = None
+
+        if self._bus is not None and self._loop is not None:
+            if rev is not None:
+                GLib.idle_add(self._emit_menu_updated, rev)
+            elif updated_items or removed_items:
+                GLib.idle_add(self._emit_items_properties_updated, updated_items, removed_items)
+
+    def show(self):
+        if self._thread is not None:
+            return
+        ready = threading.Event()
+        self._thread = threading.Thread(target=self._run_dbus_loop, args=(ready,), daemon=True)
+        self._thread.start()
+        ready.wait(timeout=2.0)
+
+    def showMessage(self, title, message, icon=None, msecs=5000):
+        if self._bus is None or self._loop is None:
+            return
+        urgency = 1
+        if icon is not None:
+            MsgIcon = QtWidgets.QSystemTrayIcon.MessageIcon
+            if icon == MsgIcon.Critical:
+                urgency = 2
+
+        def _send_notification():
+            try:
+                self._bus.call(
+                    "org.freedesktop.Notifications",
+                    "/org/freedesktop/Notifications",
+                    "org.freedesktop.Notifications",
+                    "Notify",
+                    GLib.Variant(
+                        "(susssasa{sv}i)",
+                        (
+                            "Logitech Battery",
+                            0,
+                            "input-mouse",
+                            str(title),
+                            str(message),
+                            [],
+                            {"urgency": GLib.Variant("y", urgency)},
+                            int(msecs),
+                        ),
+                    ),
+                    None,
+                    Gio.DBusCallFlags.NONE,
+                    -1,
+                    None,
+                    None,
+                )
+            except Exception:
+                pass
+            return False
+
+        GLib.idle_add(_send_notification)
+
+    def cleanup(self):
+        if self._loop is not None and self._loop.is_running():
+            GLib.idle_add(self._loop.quit)
+
+    def _on_menu_item_triggered(self, item_id):
+        with self._lock:
+            act = self._action_map.get(item_id)
+        if act is not None and act.isEnabled():
+            act.trigger()
+            self.sync_menu()
+
+    def _on_about_to_show(self):
+        self.sync_menu()
+        if self._menu is not None:
+            self._menu.aboutToShow.emit()
+
+    def _emit_sni_signal(self, signal_name):
+        if self._bus is None or self._loop is None:
+            return
+
+        def _emit():
+            try:
+                self._bus.emit_signal(None, "/StatusNotifierItem", "org.kde.StatusNotifierItem", signal_name, None)
+            except Exception:
+                pass
+            return False
+
+        GLib.idle_add(_emit)
+
+    def _emit_menu_updated(self, revision):
+        try:
+            self._bus.emit_signal(
+                None,
+                "/MenuBar",
+                "com.canonical.dbusmenu",
+                "LayoutUpdated",
+                GLib.Variant("(ui)", (revision, 0)),
+            )
+        except Exception:
+            pass
+        return False
+
+    def _emit_items_properties_updated(self, updated_items, removed_items):
+        try:
+            enc_updated = [(iid, self._encode_props(props, set())) for iid, props in updated_items]
+            self._bus.emit_signal(
+                None,
+                "/MenuBar",
+                "com.canonical.dbusmenu",
+                "ItemsPropertiesUpdated",
+                GLib.Variant("(a(ia{sv})a(ias))", (enc_updated, removed_items)),
+            )
+        except Exception:
+            pass
+        return False
+
+    def _run_dbus_loop(self, ready):
+        ctx = GLib.MainContext.new()
+        ctx.push_thread_default()
+        self._loop = GLib.MainLoop.new(ctx, False)
+        try:
+            self._bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            sni_iface = Gio.DBusNodeInfo.new_for_xml(_SNI_XML).interfaces[0]
+            menu_iface = Gio.DBusNodeInfo.new_for_xml(_DBUSMENU_XML).interfaces[0]
+            register_fn = getattr(self._bus, "register_object_with_closures2", self._bus.register_object)
+            self._sni_reg_id = register_fn(
+                "/StatusNotifierItem", sni_iface, self._handle_sni_call, self._handle_sni_prop, None
+            )
+            self._menu_reg_id = register_fn(
+                "/MenuBar", menu_iface, self._handle_menu_call, self._handle_menu_prop, None
+            )
+            self._bus.call_sync(
+                "org.kde.StatusNotifierWatcher",
+                "/StatusNotifierWatcher",
+                "org.kde.StatusNotifierWatcher",
+                "RegisterStatusNotifierItem",
+                GLib.Variant("(s)", (self._bus.get_unique_name(),)),
+                None,
+                Gio.DBusCallFlags.NONE,
+                -1,
+                None,
+            )
+        except Exception:
+            pass
+        finally:
+            ready.set()
+        self._loop.run()
+        if self._bus is not None:
+            if self._sni_reg_id:
+                self._bus.unregister_object(self._sni_reg_id)
+            if self._menu_reg_id:
+                self._bus.unregister_object(self._menu_reg_id)
+        ctx.pop_thread_default()
+
+    def _handle_sni_prop(self, _conn, _sender, _path, _iface, prop):
+        if prop == "Category":
+            return GLib.Variant("s", "ApplicationStatus")
+        if prop == "Id":
+            return GLib.Variant("s", "zzz_logitech_battery")
+        if prop == "Title":
+            return GLib.Variant("s", "Logitech Battery")
+        if prop == "Status":
+            return GLib.Variant("s", "Active")
+        if prop == "WindowId":
+            return GLib.Variant("u", 0)
+        if prop == "ItemIsMenu":
+            return GLib.Variant("b", True)
+        if prop == "Menu":
+            return GLib.Variant("o", "/MenuBar")
+        if prop in ("IconName", "OverlayIconName", "AttentionIconName", "AttentionMovieName"):
+            return GLib.Variant("s", "")
+        if prop in ("OverlayIconPixmap", "AttentionIconPixmap"):
+            return GLib.Variant("a(iiay)", [])
+        if prop == "IconPixmap":
+            with self._lock:
+                pix = [self._icon_argb] if self._icon_argb is not None else []
+            return GLib.Variant("a(iiay)", pix)
+        if prop == "ToolTip":
+            with self._lock:
+                title, body = self._tooltip
+            return GLib.Variant("(sa(iiay)ss)", ("", [], title, body))
+        return None
+
+    def _handle_sni_call(self, _conn, _sender, _path, _iface, method, _params, inv):
+        if method == "SecondaryActivate":
+            self.activated.emit(QtWidgets.QSystemTrayIcon.ActivationReason.MiddleClick)
+        inv.return_value(None)
+
+    def _handle_menu_prop(self, _conn, _sender, _path, _iface, prop):
+        if prop == "Version":
+            return GLib.Variant("u", 3)
+        if prop == "TextDirection":
+            return GLib.Variant("s", "ltr")
+        if prop == "Status":
+            return GLib.Variant("s", "normal")
+        if prop == "IconThemePath":
+            return GLib.Variant("as", [])
+        return None
+
+    @staticmethod
+    def _encode_props(props, prop_filter):
+        out = {}
+        for k, v in props.items():
+            if prop_filter and k not in prop_filter:
+                continue
+            if k in ("enabled", "visible"):
+                out[k] = GLib.Variant("b", bool(v))
+            elif k == "toggle-state":
+                out[k] = GLib.Variant("i", int(v))
+            elif k == "icon-data":
+                out[k] = GLib.Variant("ay", v)
+            else:
+                out[k] = GLib.Variant("s", str(v))
+        return out
+
+    def _build_layout_tuple(self, nodes, node_id, depth, prop_filter):
+        props, child_ids = nodes.get(node_id, ({}, []))
+        encoded = self._encode_props(props, prop_filter)
+        children = []
+        if depth != 0:
+            next_depth = depth - 1 if depth > 0 else -1
+            for cid in child_ids:
+                children.append(self._build_layout_variant(nodes, cid, next_depth, prop_filter))
+        return (node_id, encoded, children)
+
+    def _build_layout_variant(self, nodes, node_id, depth, prop_filter):
+        return GLib.Variant("(ia{sv}av)", self._build_layout_tuple(nodes, node_id, depth, prop_filter))
+
+    def _handle_menu_call(self, _conn, _sender, _path, _iface, method, params, inv):
+        if method == "GetLayout":
+            parent_id, depth, prop_filter = params.unpack()
+            with self._lock:
+                rev = self._menu_revision
+                nodes = dict(self._menu_nodes)
+            layout_tuple = self._build_layout_tuple(nodes, parent_id, depth, set(prop_filter))
+            inv.return_value(GLib.Variant("(u(ia{sv}av))", (rev, layout_tuple)))
+            return
+        if method == "GetGroupProperties":
+            ids, prop_filter = params.unpack()
+            flt = set(prop_filter)
+            with self._lock:
+                nodes = dict(self._menu_nodes)
+            res = []
+            for iid in ids:
+                if iid in nodes:
+                    res.append((iid, self._encode_props(nodes[iid][0], flt)))
+            inv.return_value(GLib.Variant("(a(ia{sv}))", (res,)))
+            return
+        if method == "GetProperty":
+            iid, prop_name = params.unpack()
+            with self._lock:
+                nodes = dict(self._menu_nodes)
+            props = nodes.get(iid, ({}, []))[0]
+            encoded = self._encode_props(props, {prop_name})
+            val = encoded.get(prop_name, GLib.Variant("s", ""))
+            inv.return_value(GLib.Variant("(v)", (val,)))
+            return
+        if method == "AboutToShow":
+            (iid,) = params.unpack()
+            if iid == 0:
+                self._about_to_show.emit()
+            inv.return_value(GLib.Variant("(b)", (False,)))
+            return
+        if method == "AboutToShowGroup":
+            (ids,) = params.unpack()
+            if 0 in ids:
+                self._about_to_show.emit()
+            inv.return_value(GLib.Variant("(aiai)", ([], [])))
+            return
+        if method == "Event":
+            iid, event_id, _data, _ts = params.unpack()
+            if event_id == "clicked":
+                self._menu_triggered.emit(iid)
+            inv.return_value(None)
+            return
+        if method == "EventGroup":
+            (events,) = params.unpack()
+            for iid, event_id, _data, _ts in events:
+                if event_id == "clicked":
+                    self._menu_triggered.emit(iid)
+            inv.return_value(GLib.Variant("(ai)", ([],)))
+            return
+        inv.return_value(None)
 
 
 # 2. Worker Thread for Hardware Read (prevents main GUI thread blocking/freezing)
@@ -700,26 +1270,36 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
         self.horizontal_layout = self.settings.value("horizontal_layout", False, type=bool)
         
         raw_style = self.settings.value("icon_style", 0, type=int)
-        if raw_style == 2:
-            self.icon_style = 1 # Colored SVG Icons
-        else:
-            self.icon_style = raw_style
-            
-        self.colored_theme = self.settings.value("colored_theme", 0, type=int) # 0=dynamic, 1=amber, etc.
+        self.icon_style = 1 if raw_style in (1, 2) else 0
+
         self.theme_colors = [
-            "dynamic", "amber", "blue", "cyan", "green", "indigo", 
+            "dynamic", "amber", "blue", "cyan", "green", "indigo",
             "lime", "orange", "pink", "purple", "red", "teal", "yellow"
         ]
+        self.colored_theme = _clamp(
+            self.settings.value("colored_theme", 0, type=int),
+            0,
+            len(self.theme_colors) - 1,
+        )
         self.show_text = self.settings.value("show_text", False, type=bool)
-        self.poll_interval = self.settings.value("poll_interval", 10, type=int)
+        raw_interval = self.settings.value("poll_interval", 10, type=int)
+        self.poll_interval = raw_interval if raw_interval in (5, 10, 30, 60) else 10
         self.autostart_enabled = self.settings.value("autostart", False, type=bool)
-        self.charged_threshold = self.settings.value("charged_threshold", 95, type=int)
-        self.warning_threshold = self.settings.value("warning_threshold", 20, type=int)
-        self.critical_threshold = self.settings.value("critical_threshold", 14, type=int)
+        self.charged_threshold = _clamp(self.settings.value("charged_threshold", 95, type=int), 80, 100)
+        self.warning_threshold = _clamp(
+            self.settings.value("warning_threshold", 20, type=int),
+            2,
+            self.charged_threshold - 1,
+        )
+        self.critical_threshold = _clamp(
+            self.settings.value("critical_threshold", 14, type=int),
+            1,
+            self.warning_threshold - 1,
+        )
         self.notify_charged = self.settings.value("notify_charged", True, type=bool)
         self.notify_warning = self.settings.value("notify_warning", True, type=bool)
         self.notify_critical = self.settings.value("notify_critical", True, type=bool)
-        self.icon_scale = self.settings.value("icon_scale", 100, type=int)
+        self.icon_scale = _clamp(self.settings.value("icon_scale", 100, type=int), 70, 140)
         
         # Status colors configuration
         self.color_normal = self.settings.value("color_normal", "#E0E0E0", type=str)
@@ -732,13 +1312,13 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
         if len(self.color_empty) == 9:
             self.color_empty = "#" + self.color_empty[3:]
             
-        self.track_opacity = self.settings.value("track_opacity", 25, type=int)
+        self.track_opacity = _clamp(self.settings.value("track_opacity", 25, type=int), 0, 100)
         
         # Load charged timestamp (float or None)
         self.last_charged_time = self.settings.value("last_charged_time", 0.0, type=float)
         
-        # Load programmatic style (0=solid, 1=segmented, 2=minimalist, 3=capsule)
-        self.programmatic_style = self.settings.value("programmatic_style", 0, type=int)
+        # Load programmatic style (0=solid, 1=segmented, 2=minimalist, 3=capsule, 4=gradient, 5=ring)
+        self.programmatic_style = _clamp(self.settings.value("programmatic_style", 0, type=int), 0, 5)
 
         # Set Breeze or Fusion style with RichMenuStyle proxy
         if "Breeze" in QtWidgets.QStyleFactory.keys():
@@ -874,15 +1454,9 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
         # Always draw clean vector checkbox to ensure reliable distinction across all icon themes
         pix = QtGui.QPixmap(24, 24)
         pix.fill(QtGui.QColor(0, 0, 0, 0))
-        
-        NoPen = getattr(QtCore.Qt.PenStyle, 'NoPen', getattr(QtCore.Qt, 'NoPen', 0))
-        NoBrush = getattr(QtCore.Qt.BrushStyle, 'NoBrush', getattr(QtCore.Qt, 'NoBrush', 0))
-        RoundCap = getattr(QtCore.Qt.PenCapStyle, 'RoundCap', getattr(QtCore.Qt, 'RoundCap', 0x20))
-        RoundJoin = getattr(QtCore.Qt.PenJoinStyle, 'RoundJoin', getattr(QtCore.Qt, 'RoundJoin', 0x40))
-        Antialiasing = getattr(QtGui.QPainter.RenderHint, 'Antialiasing', getattr(QtGui.QPainter, 'Antialiasing', 1))
-        
+
         p = QtGui.QPainter(pix)
-        p.setRenderHint(Antialiasing)
+        p.setRenderHint(AntialiasingHint)
         rect = QtCore.QRectF(3, 3, 18, 18)
         if checked:
             p.setBrush(QtGui.QBrush(QtGui.QColor("#2ecc71")))
@@ -903,8 +1477,11 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
         return QtGui.QIcon(pix)
 
     def init_tray(self):
-        # Create System Tray Icon
-        self.tray_icon = QtWidgets.QSystemTrayIcon(self)
+        # Create System Tray Icon (prefer native SNI with ItemIsMenu=True on Linux/Wayland)
+        if _can_use_native_sni():
+            self.tray_icon = NativeStatusNotifierTray(self)
+        else:
+            self.tray_icon = QtWidgets.QSystemTrayIcon(self)
         self.update_icon()
         
         # Construct Context Menu
@@ -984,12 +1561,19 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
         self.tray_icon.setContextMenu(self.menu)
         self.tray_icon.show()
         
-        # Support clicking the tray icon to trigger manual refresh
+        # Open menu on left-click fallback (QSystemTrayIcon) and refresh on middle-click / menu open
         self.tray_icon.activated.connect(self.on_tray_activated)
+        self.menu.aboutToShow.connect(self.start_query)
 
     def on_tray_activated(self, reason):
-        # Click or double click refreshes the battery state instantly
-        if reason in [QtWidgets.QSystemTrayIcon.ActivationReason.Trigger, QtWidgets.QSystemTrayIcon.ActivationReason.DoubleClick]:
+        if reason == QtWidgets.QSystemTrayIcon.ActivationReason.Trigger:
+            if isinstance(self.tray_icon, QtWidgets.QSystemTrayIcon):
+                if self.menu.isVisible():
+                    self.menu.close()
+                    return
+                self.start_query()
+                self.menu.popup(QtGui.QCursor.pos())
+        elif reason == QtWidgets.QSystemTrayIcon.ActivationReason.MiddleClick:
             self.start_query()
 
     def show_preferences(self):
@@ -1098,6 +1682,8 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
                 else:
                     self.time_on_battery_action.setText("Runtime: Unknown")
             self.tray_icon.setToolTip(f"Logitech Battery Monitor\n{self.error_details}")
+            if hasattr(self.tray_icon, "sync_menu"):
+                self.tray_icon.sync_menu()
             return
 
         if not self.has_valid_data:
@@ -1141,6 +1727,8 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
             self.tray_icon.setToolTip(
                 f"{self.device_name}\nCharge: {percentage}% ({state_label}{charge_est_suffix})\n{on_batt_text}"
             )
+            if hasattr(self.tray_icon, "sync_menu"):
+                self.tray_icon.sync_menu()
             return
 
         if hasattr(self, 'state_action'):
@@ -1176,6 +1764,8 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
         self.tray_icon.setToolTip(
             f"{self.device_name}\nCharge: {percentage}%{estimate}\n{on_batt_text}\nDrain Rate: ~{rate_val:.2f}%/hr"
         )
+        if hasattr(self.tray_icon, "sync_menu"):
+            self.tray_icon.sync_menu()
 
     def check_notifications(self, percentage, is_charging):
         dev_name = self.device_name or "Logitech Device"
@@ -1251,6 +1841,8 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
         self._persist_cycle_state()
         self.settings.setValue("learned_drain_rate", self.learned_drain_rate)
         self.settings.sync()
+        if hasattr(self, "tray_icon") and hasattr(self.tray_icon, "cleanup"):
+            self.tray_icon.cleanup()
 
     def _reset_discharge_cycle(self, now, percentage, reset_runtime=False):
         """Reset discharge cycle tracking to start fresh from percentage."""
@@ -1279,6 +1871,14 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
                 self.charge_start_time = now
                 self.charge_samples = [(now, percentage)]
                 self.settings.setValue("charge_start_time", self.charge_start_time)
+                self.settings.setValue("charge_start_percent", self.charge_start_percent)
+            elif self.charge_samples and percentage <= self.charge_samples[-1][1] - 5:
+                # Hardware fuel-gauge recalibrated downward mid-charge; restart ETA samples cleanly
+                self.charge_samples = [(now, percentage)]
+                self.charge_start_percent = min(self.charge_start_percent, percentage)
+                if not self.battery_history:
+                    self.cycle_start_percent = percentage
+                    self.settings.setValue("cycle_start_percent", self.cycle_start_percent)
                 self.settings.setValue("charge_start_percent", self.charge_start_percent)
             elif not self.charge_samples or percentage > self.charge_samples[-1][1]:
                 self.charge_samples.append((now, percentage))
@@ -1463,13 +2063,67 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
 
 
         
+    def _draw_battery_interior(self, painter, shell_rect, margin, percentage, is_horizontal, color):
+        """Draw segmented or continuous interior fill for horizontal/vertical battery icons."""
+        is_gradient = (self.programmatic_style == 4)
+        inner_w = shell_rect.width() - (margin * 2)
+        inner_h = shell_rect.height() - (margin * 2)
+
+        if self.programmatic_style == 1:
+            gap = 2.0
+            thresholds = (1, 50, 80)
+            if is_horizontal:
+                seg_w = (inner_w - 2 * gap) / 3.0
+                for i, thresh in enumerate(thresholds):
+                    if percentage < thresh:
+                        continue
+                    x = shell_rect.x() + margin + (seg_w + gap) * i
+                    seg_rect = QtCore.QRectF(x, shell_rect.y() + margin, seg_w, inner_h)
+                    painter.drawRoundedRect(seg_rect, 1.0, 1.0)
+            else:
+                seg_h = (inner_h - 2 * gap) / 3.0
+                for i, thresh in enumerate(thresholds):
+                    if percentage < thresh:
+                        continue
+                    y = shell_rect.bottom() - margin - seg_h * (i + 1) - gap * i
+                    seg_rect = QtCore.QRectF(shell_rect.x() + margin, y, inner_w, seg_h)
+                    painter.drawRoundedRect(seg_rect, 1.0, 1.0)
+            return
+
+        ratio = max(0.0, min(1.0, percentage / 100.0))
+        if ratio <= 0.0:
+            return
+
+        if is_horizontal:
+            bar_w = inner_w * ratio
+            fill_rect = QtCore.QRectF(shell_rect.x() + margin, shell_rect.y() + margin, bar_w, inner_h)
+            fill_round = fill_rect.height() / 2.0 if self.programmatic_style == 3 else 1.5
+            grad_pts = (fill_rect.left(), 0, fill_rect.right(), 0)
+        else:
+            bar_h = inner_h * ratio
+            fill_rect = QtCore.QRectF(shell_rect.x() + margin, shell_rect.bottom() - margin - bar_h, inner_w, bar_h)
+            fill_round = fill_rect.width() / 2.0 if self.programmatic_style == 3 else 1.5
+            grad_pts = (0, fill_rect.bottom(), 0, fill_rect.top())
+
+        if is_gradient:
+            grad = QtGui.QLinearGradient(*grad_pts)
+            grad.setColorAt(0.0, QtGui.QColor("#FF3B30"))
+            grad.setColorAt(0.5, QtGui.QColor("#FF9500"))
+            grad.setColorAt(1.0, QtGui.QColor("#34C759"))
+            painter.setBrush(QtGui.QBrush(grad))
+            painter.setPen(NoPen)
+        else:
+            painter.setBrush(QtGui.QBrush(color))
+
+        painter.drawRoundedRect(fill_rect, fill_round, fill_round)
+
     def draw_battery_icon(self, percentage, is_charging, is_horizontal, show_text, battery_color_hex):
         size = 32
         pixmap = QtGui.QPixmap(size, size)
         pixmap.fill(QtGui.QColor(0, 0, 0, 0)) # transparent background
         
         painter = QtGui.QPainter(pixmap)
-        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+        painter.setRenderHint(AntialiasingHint)
         
         # Apply visual zoom scaling around center
         zoom_scale = getattr(self, "icon_scale", 100) / 100.0
@@ -1488,16 +2142,16 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
             track_opacity_val = getattr(self, "track_opacity", 25)
             track_color.setAlpha(int((track_opacity_val / 100.0) * 255))
             painter.setPen(QtGui.QPen(track_color, stroke_w))
-            painter.setBrush(QtCore.Qt.NoBrush)
+            painter.setBrush(NoBrush)
             painter.drawArc(rect, 0, 360 * 16)
             
             # Progress arc overlay
             color = QtGui.QColor(battery_color_hex)
-            pen = QtGui.QPen(color, stroke_w, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap)
+            pen = QtGui.QPen(color, stroke_w, SolidLine, RoundCap)
             painter.setPen(pen)
             
             starting_angle = 90 * 16 # Top center
-            span_angle = int(- (percentage / 100.0) * 360 * 16)
+            span_angle = round(-(percentage / 100.0) * 360 * 16)
             painter.drawArc(rect, starting_angle, span_angle)
             
             # Draw charging symbol in center if charging
@@ -1513,106 +2167,27 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
                 painter.drawLine(center_x - 4, center_y, center_x + 4, center_y)
                 painter.drawLine(center_x, center_y - 4, center_x, center_y + 4)
             
-            # Text will draw in center natively by text overlay if enabled
-            
         else:
             color = QtGui.QColor(battery_color_hex)
             pen_width = 1.2 if self.programmatic_style == 2 else 2.5
-            pen = QtGui.QPen(color, pen_width)
-            painter.setPen(pen)
-            
-            is_gradient = (self.programmatic_style == 4)
+            painter.setPen(QtGui.QPen(color, pen_width))
             
             if is_horizontal:
-                # Draw Horizontal battery shape
                 shell_rect = QtCore.QRectF(2, 7, 24, 18)
                 term_rect = QtCore.QRectF(26, 12, 3, 8)
-                
-                # Rounded capsule style rounding
                 shell_round = shell_rect.height() / 2.0 if self.programmatic_style == 3 else 3.0
-                painter.drawRoundedRect(shell_rect, shell_round, shell_round)
-                painter.setBrush(QtGui.QBrush(color))
-                painter.drawRoundedRect(term_rect, 1, 1)
-                
-                margin = 2.0 if self.programmatic_style == 2 else 4.0
-                fill_width = shell_rect.width() - (margin * 2)
-                
-                if not show_text:
-                    if self.programmatic_style == 1:
-                        # Segmented (3 blocks)
-                        gap = 2.0
-                        seg_w = (fill_width - 2 * gap) / 3.0
-                        for i in range(3):
-                            if i == 0 and percentage < 15: continue
-                            if i == 1 and percentage < 50: continue
-                            if i == 2 and percentage < 80: continue
-                            
-                            x = shell_rect.x() + margin + seg_w * i + gap * i
-                            seg_rect = QtCore.QRectF(x, shell_rect.y() + margin, seg_w, shell_rect.height() - (margin * 2))
-                            painter.drawRoundedRect(seg_rect, 1.0, 1.0)
-                    else:
-                        # Solid or Capsule
-                        bar_w = max(0.0, fill_width * (percentage / 100.0))
-                        if bar_w > 0:
-                            fill_rect = QtCore.QRectF(shell_rect.x() + margin, shell_rect.y() + margin, bar_w, shell_rect.height() - (margin * 2))
-                            fill_round = fill_rect.height() / 2.0 if self.programmatic_style == 3 else 1.5
-                            
-                            if is_gradient:
-                                grad = QtGui.QLinearGradient(fill_rect.left(), 0, fill_rect.right(), 0)
-                                grad.setColorAt(0.0, QtGui.QColor("#FF3B30")) # Red
-                                grad.setColorAt(0.5, QtGui.QColor("#FF9500")) # Orange
-                                grad.setColorAt(1.0, QtGui.QColor("#34C759")) # Green
-                                painter.setBrush(QtGui.QBrush(grad))
-                                painter.setPen(QtCore.Qt.NoPen)
-                            else:
-                                painter.setBrush(QtGui.QBrush(color))
-                                
-                            painter.drawRoundedRect(fill_rect, fill_round, fill_round)
             else:
-                # Draw Vertical battery shape
                 shell_rect = QtCore.QRectF(7, 5, 18, 25)
                 term_rect = QtCore.QRectF(12, 2, 8, 3)
-                
-                # Rounded capsule style rounding
                 shell_round = shell_rect.width() / 2.0 if self.programmatic_style == 3 else 3.0
-                painter.drawRoundedRect(shell_rect, shell_round, shell_round)
-                painter.setBrush(QtGui.QBrush(color))
-                painter.drawRoundedRect(term_rect, 1, 1)
-                
+
+            painter.drawRoundedRect(shell_rect, shell_round, shell_round)
+            painter.setBrush(QtGui.QBrush(color))
+            painter.drawRoundedRect(term_rect, 1, 1)
+
+            if not show_text:
                 margin = 2.0 if self.programmatic_style == 2 else 4.0
-                fill_height = shell_rect.height() - (margin * 2)
-                
-                if not show_text:
-                    if self.programmatic_style == 1:
-                        # Segmented (3 blocks)
-                        gap = 2.0
-                        seg_h = (fill_height - 2 * gap) / 3.0
-                        for i in range(3):
-                            if i == 0 and percentage < 15: continue
-                            if i == 1 and percentage < 50: continue
-                            if i == 2 and percentage < 80: continue
-                            
-                            y = shell_rect.bottom() - margin - seg_h * (i + 1) - gap * i
-                            seg_rect = QtCore.QRectF(shell_rect.x() + margin, y, shell_rect.width() - (margin * 2), seg_h)
-                            painter.drawRoundedRect(seg_rect, 1.0, 1.0)
-                    else:
-                        # Solid or Capsule
-                        bar_h = max(0.0, fill_height * (percentage / 100.0))
-                        if bar_h > 0:
-                            fill_rect = QtCore.QRectF(shell_rect.x() + margin, shell_rect.bottom() - margin - bar_h, shell_rect.width() - (margin * 2), bar_h)
-                            fill_round = fill_rect.width() / 2.0 if self.programmatic_style == 3 else 1.5
-                            
-                            if is_gradient:
-                                grad = QtGui.QLinearGradient(0, fill_rect.bottom(), 0, fill_rect.top())
-                                grad.setColorAt(0.0, QtGui.QColor("#FF3B30")) # Red
-                                grad.setColorAt(0.5, QtGui.QColor("#FF9500")) # Orange
-                                grad.setColorAt(1.0, QtGui.QColor("#34C759")) # Green
-                                painter.setBrush(QtGui.QBrush(grad))
-                                painter.setPen(QtCore.Qt.NoPen)
-                            else:
-                                painter.setBrush(QtGui.QBrush(color))
-                                
-                            painter.drawRoundedRect(fill_rect, fill_round, fill_round)
+                self._draw_battery_interior(painter, shell_rect, margin, percentage, is_horizontal, color)
                 
         # Draw charging indicator (+ symbol) on top of battery shape if charging
         # (Only draw if standard shapes are active, Circular has its own charging symbol)
@@ -1634,7 +2209,7 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
             
         elif show_text and self.query_success:
             # Draw percentage numbers inside the battery shell
-            font = QtGui.QFont("Inter", 8, QtGui.QFont.Weight.Bold)
+            font = QtGui.QFont("Inter", 8, FontWeightBold)
             painter.setFont(font)
             
             txt = str(percentage)
@@ -1661,7 +2236,7 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
         painter.end()
         return QtGui.QIcon(pixmap)
 
-    def load_svg_icon(self, filename, show_text, is_horizontal, color_override=None):
+    def load_svg_icon(self, filename, show_text, is_horizontal, color_override=None, percentage=None):
         svg_path = os.path.join(self.script_dir, "icons", filename)
         size = 32
         pixmap = QtGui.QPixmap(size, size)
@@ -1680,7 +2255,6 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
             try:
                 with open(svg_path, 'r', encoding='utf-8') as f:
                     svg_data = f.read()
-                import re
                 recolored = re.sub(r'fill="[^"]*"', f'fill="{color_override}"', svg_data)
                 renderer = QtSvg.QSvgRenderer(QtCore.QByteArray(recolored.encode('utf-8')))
             except Exception:
@@ -1704,17 +2278,14 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
         painter.resetTransform()
             
         if show_text and self.has_valid_data and not self.is_charging:
-            AntialiasingHint = getattr(QtGui.QPainter.RenderHint, 'Antialiasing', getattr(QtGui.QPainter, 'Antialiasing', 1))
-            TextAntialiasingHint = getattr(QtGui.QPainter.RenderHint, 'TextAntialiasing', getattr(QtGui.QPainter, 'TextAntialiasing', 2))
-            FontWeightBold = getattr(QtGui.QFont.Weight, 'Bold', getattr(QtGui.QFont, 'Bold', 75))
-
             painter.setRenderHint(AntialiasingHint)
             painter.setRenderHint(TextAntialiasingHint)
             
             font = QtGui.QFont("Sans Serif", max(6, round(9 * zoom_scale)), FontWeightBold)
             painter.setFont(font)
             
-            text = str(self.battery_percentage)
+            pct = self.battery_percentage if percentage is None else percentage
+            text = str(pct)
             rect = QtCore.QRectF(pixmap.rect())
             
             bg_color = QtGui.QColor("#FFFFFF")
@@ -1736,13 +2307,14 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
             self.action_autostart.setIcon(self.get_checkbox_icon(self.autostart_enabled))
         # Update refresh interval checkmarks in tray menu
         if hasattr(self, 'interval_menu'):
+            target = str(self.poll_interval)
             for act in self.interval_menu.actions():
-                if act.text().startswith(str(self.poll_interval)):
-                    act.setChecked(True)
-                else:
-                    act.setChecked(False)
+                parts = act.text().split()
+                act.setChecked(bool(parts and parts[0] == target))
         if hasattr(self, 'status_action'):
             self.status_action.setIcon(self.get_battery_status_icon(self.battery_percentage, self.is_charging))
+        if hasattr(self, 'tray_icon') and hasattr(self.tray_icon, "sync_menu"):
+            self.tray_icon.sync_menu()
 
     def set_interval(self, seconds):
         self.poll_interval = seconds

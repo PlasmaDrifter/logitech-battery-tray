@@ -243,6 +243,96 @@ def test_app_cycle_charging_rebound_and_svg(tmp_path, monkeypatch):
     assert app.warning_threshold == orig_warn
 
 
+def test_tray_left_click_opens_menu(tmp_path, monkeypatch):
+    """Verify left-clicking QSystemTrayIcon opens the popup menu."""
+    app = _make_isolated_app(tmp_path, monkeypatch)
+    popped = []
+    monkeypatch.setattr(app.menu, "popup", lambda pos: popped.append(pos))
+    app.on_tray_activated(lb.QtWidgets.QSystemTrayIcon.ActivationReason.Trigger)
+    assert len(popped) == 1
+
+
+def test_native_sni_item_is_menu_and_layout(tmp_path, monkeypatch):
+    """Verify NativeStatusNotifierTray exposes ItemIsMenu=True and serializes QMenu layout."""
+    if not lb._HAS_GIO_DBUS:
+        return
+    app = _make_isolated_app(tmp_path, monkeypatch)
+    sni = lb.NativeStatusNotifierTray(app)
+    sni.setIcon(app.get_battery_status_icon(80, False))
+    sni.setToolTip("Logitech G502 X PLUS\nCharge: 80%")
+    sni.setContextMenu(app.menu)
+
+    assert sni._handle_sni_prop(None, "", "", "", "Category").unpack() == "ApplicationStatus"
+    assert sni._handle_sni_prop(None, "", "", "", "ItemIsMenu").unpack() is True
+    assert sni._handle_sni_prop(None, "", "", "", "Menu").unpack() == "/MenuBar"
+    assert len(sni._handle_sni_prop(None, "", "", "", "IconPixmap").unpack()) == 1
+    assert sni._handle_sni_prop(None, "", "", "", "ToolTip").unpack()[2] == "Logitech G502 X PLUS"
+
+    with sni._lock:
+        rev = sni._menu_revision
+        nodes = dict(sni._menu_nodes)
+    layout_tuple = sni._build_layout_tuple(nodes, 0, -1, set())
+    packed = lb.GLib.Variant("(u(ia{sv}av))", (rev, layout_tuple))
+    unpacked = packed.unpack()
+    assert unpacked[0] == rev
+    assert unpacked[1][0] == 0
+    assert len(unpacked[1][2]) > 0
+
+    # Verify item IDs stay permanent when an action toggles hidden/visible
+    ids_before = list(sni._menu_nodes[0][1])
+    app.state_action.setVisible(True)
+    sni.sync_menu()
+    ids_after = list(sni._menu_nodes[0][1])
+    app.state_action.setVisible(False)
+    assert ids_before == ids_after
+
+
+def test_charging_recalibration_drop_recovers_eta(tmp_path, monkeypatch):
+    """Verify downward fuel-gauge recalibration mid-charge resets samples so ETA resumes."""
+    app = _make_isolated_app(tmp_path, monkeypatch)
+    app.settings.clear()
+    app.battery_history = []
+    app.charge_start_time = 0.0
+    app.charge_start_percent = None
+    app.charge_samples = []
+    app.charged_threshold = 92
+    app.query_success = True
+
+    app.apply_battery_data(78, True, status_code=1)
+    app.apply_battery_data(85, True, status_code=1)
+    # Fuel gauge recalibrates downward from 85% -> 59%
+    app.apply_battery_data(59, True, status_code=1)
+    assert app.charge_start_percent == 59
+    assert len(app.charge_samples) == 1
+    assert app.charge_samples[0][1] == 59
+
+    # Subsequent charging climb from 59% -> 65% yields valid ETA again
+    t0 = app.charge_samples[0][0]
+    app.charge_samples = [(t0 - 300.0, 59)]
+    app.apply_battery_data(65, True, status_code=1)
+    eta = lb.estimate_charge_seconds_left(app.charge_samples, 65, status_code=1)
+    assert eta is not None and eta > 60.0
+
+
+def test_draw_battery_icon_all_styles(tmp_path, monkeypatch):
+    """Verify all 6 programmatic icon styles render cleanly in both orientations and low %."""
+    app = _make_isolated_app(tmp_path, monkeypatch)
+    app.has_valid_data = True
+    app.query_success = True
+    orig_style = app.programmatic_style
+    try:
+        for style in range(6):
+            app.programmatic_style = style
+            for horiz in (False, True):
+                for pct in (0, 5, 50, 100):
+                    icon = app.draw_battery_icon(pct, False, horiz, False, "#E0E0E0")
+                    assert not icon.isNull()
+                chg_icon = app.draw_battery_icon(50, True, horiz, True, "#2ECC71")
+                assert not chg_icon.isNull()
+    finally:
+        app.programmatic_style = orig_style
+
+
 def test_format_duration_variants():
     """Verify runtime and rounded estimate formatting."""
     # Direct test via standalone method call

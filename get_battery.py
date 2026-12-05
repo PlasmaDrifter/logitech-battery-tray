@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 import json
 import os
 import select
@@ -39,7 +40,7 @@ def get_logitech_hidraw_devices():
                     'vendor': '046d',
                     'product': product
                 })
-        except Exception:
+        except (OSError, ValueError):
             pass
     # Prioritize dedicated mouse/keyboard devices over generic USB receiver nodes
     devices.sort(key=lambda d: 1 if 'receiver' in d['name'].lower() else 0)
@@ -51,7 +52,7 @@ def _flush_fd(fd):
     try:
         while os.read(fd, 64):
             pass
-    except Exception:
+    except OSError:
         pass
 
 
@@ -62,7 +63,7 @@ def _send_and_wait_hidpp(fd, cmd, device_idx, expected_feat_idx, expected_fn_sw,
     """
     try:
         os.write(fd, cmd)
-    except Exception:
+    except OSError:
         return None, True
 
     deadline = time.monotonic() + timeout_sec
@@ -72,7 +73,7 @@ def _send_and_wait_hidpp(fd, cmd, device_idx, expected_feat_idx, expected_fn_sw,
             return None, False
         try:
             readable, _, _ = select.select([fd], [], [], remaining)
-        except Exception:
+        except (OSError, ValueError):
             return None, False
         if not readable:
             return None, False
@@ -81,7 +82,7 @@ def _send_and_wait_hidpp(fd, cmd, device_idx, expected_feat_idx, expected_fn_sw,
             data = os.read(fd, 64)
         except BlockingIOError:
             continue
-        except Exception:
+        except OSError:
             return None, True
 
         if not data or data[0] not in (0x10, 0x11) or len(data) < 5:
@@ -155,7 +156,7 @@ def query_battery(dev_path, device_idx):
     """Open dev_path and query Unified Battery (0x1004) then Legacy Battery Status (0x1000)."""
     try:
         fd = os.open(dev_path, os.O_RDWR | os.O_NONBLOCK)
-    except Exception:
+    except OSError:
         return None
 
     try:

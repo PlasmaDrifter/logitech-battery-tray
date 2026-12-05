@@ -161,7 +161,7 @@ Launch the application using any of the following methods:
 - **Command Line**: Run `logitech-battery-tray` from any terminal.
 - **Direct Script**: Run `python3 logitech_battery.py` from the project directory.
 
-### System Tray Right-Click Menu
+### System Tray Menu (Left-Click or Right-Click)
 - **Logitech Device**: Connected device model name.
 - **Battery Status & Progress Bar**: Live battery percentage, condition-colored progress bar, and status icon.
 - **Estimated Time Left**: Remaining hours estimate calculated from recent discharge rate (or estimated time to full while charging).
