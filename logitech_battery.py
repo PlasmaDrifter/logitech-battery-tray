@@ -1610,16 +1610,26 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
 
     def start_query(self):
         # Prevent starting a worker if one is currently active
-        if self.worker and self.worker.isRunning():
-            return
-        
+        if self.worker is not None:
+            try:
+                if self.worker.isRunning():
+                    return
+            except RuntimeError:
+                self.worker = None
+
         # Disable Refresh button during query to indicate activity
         self.refresh_action.setEnabled(False)
-        
-        self.worker = QueryWorker(self.query_script)
-        self.worker.result_ready.connect(self.handle_query_result)
-        self.worker.finished.connect(self.worker.deleteLater)
-        self.worker.start()
+
+        worker = QueryWorker(self.query_script)
+        self.worker = worker
+        worker.result_ready.connect(self.handle_query_result)
+        worker.finished.connect(lambda w=worker: self._clear_worker(w))
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    def _clear_worker(self, worker):
+        if self.worker is worker:
+            self.worker = None
 
     def handle_query_result(self, result):
         self.refresh_action.setEnabled(True)

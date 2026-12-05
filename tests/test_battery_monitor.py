@@ -14,6 +14,8 @@ if str(PROJECT_DIR) not in sys.path:
 import get_battery  # noqa: E402
 import logitech_battery as lb  # noqa: E402
 
+_REAL_START_QUERY = lb.LogitechBatteryTrayApp.start_query
+
 
 def test_estimate_discharge_rate_diurnal_stability():
     """Verify multi-day diurnal cycles do not oscillate wildly across day/night boundaries."""
@@ -396,3 +398,33 @@ def test_show_text_retained_while_sleeping(tmp_path, monkeypatch):
     svg_icon = app.load_svg_icon("battery-half-green.svg", True, False, color_override="#E0E0E0", percentage=75)
     assert not prog_icon.isNull()
     assert not svg_icon.isNull()
+
+
+def test_start_query_repeated_after_worker_deleted(tmp_path, monkeypatch):
+    """Verify repeated start_query calls do not fail after QueryWorker.deleteLater()."""
+    app = _make_isolated_app(tmp_path, monkeypatch)
+
+    class _FakeWorker(lb.QtCore.QObject):
+        result_ready = lb.QtCoreSignal(dict)
+        finished = lb.QtCoreSignal()
+
+        def __init__(self, script_path):
+            super().__init__()
+            self.script_path = script_path
+
+        def isRunning(self):
+            return False
+
+        def start(self):
+            self.result_ready.emit({"success": True, "percentage": 85, "status": "discharging", "status_code": 0})
+            self.finished.emit()
+
+    monkeypatch.setattr(lb.LogitechBatteryTrayApp, "start_query", _REAL_START_QUERY)
+    monkeypatch.setattr(lb, "QueryWorker", _FakeWorker)
+    app.worker = None
+    app.start_query()
+    lb.QtWidgets.QApplication.processEvents()
+    assert app.worker is None
+    app.start_query()
+    lb.QtWidgets.QApplication.processEvents()
+    assert app.battery_percentage == 85
