@@ -15,6 +15,9 @@ A lightweight, feature-rich system tray battery monitor for Logitech wireless mi
 ### Settings & Preferences
 ![Preferences Window](assets/preferences_preview.png)
 
+### System Tray Popup Menu
+![Tray Popup Menu](assets/tray_menu_preview.png)
+
 ### System Tray Menu & Battery States
 ![Tray Menu States](assets/tray_menu_all_states.png)
 
