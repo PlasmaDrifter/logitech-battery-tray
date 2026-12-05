@@ -28,7 +28,7 @@ except Exception:
     _HAS_GIO_DBUS = False
 
 
-__version__ = "1.1.6"
+__version__ = "1.1.7"
 
 MIN_DRAIN_RATE = 0.10
 MAX_DRAIN_RATE = 4.0
@@ -174,6 +174,49 @@ def estimate_discharge_rate(history, current_percentage, cycle_active_seconds, c
     return _clamp(eff, MIN_DRAIN_RATE, MAX_DRAIN_RATE), can_learn
 
 
+def estimate_recent_window_rate(history, current_percentage, cycle_active_seconds, window_hours=2.0):
+    """Estimate recent battery drain rate (%/hr) over the trailing window_hours."""
+    cur_h = max(0.0, float(cycle_active_seconds)) / 3600.0
+    if cur_h < 0.25 or not history:
+        return None
+
+    pts = [
+        (float(p.get("active_seconds", 0.0)) / 3600.0, float(p.get("percent", current_percentage)))
+        for p in history
+    ]
+    cur_pct = float(current_percentage)
+    if cur_h > pts[-1][0]:
+        pts.append((cur_h, cur_pct))
+    elif cur_h == pts[-1][0]:
+        pts[-1] = (cur_h, cur_pct)
+
+    if len(pts) < 2:
+        return None
+
+    start_h = max(pts[0][0], cur_h - float(window_hours))
+    span_h = cur_h - start_h
+    if span_h < 0.25:
+        return None
+
+    start_pct = pts[0][1]
+    for i in range(len(pts) - 1):
+        t0, p0 = pts[i]
+        t1, p1 = pts[i + 1]
+        if t0 <= start_h <= t1:
+            if t1 > t0:
+                frac = (start_h - t0) / (t1 - t0)
+                start_pct = p0 + frac * (p1 - p0)
+            else:
+                start_pct = p0
+            break
+    else:
+        if start_h >= pts[-1][0]:
+            start_pct = pts[-1][1]
+
+    rate = max(0.0, (start_pct - cur_pct) / span_h)
+    return min(rate, MAX_DRAIN_RATE)
+
+
 def estimate_charge_seconds_left(charge_samples, current_percentage, status_code=1, now=None):
     """Estimate remaining seconds to full charge (100%) from current charging session samples."""
     if status_code == 3 or current_percentage >= 100 or len(charge_samples) < 2:
@@ -235,11 +278,6 @@ else:
     QtAlignHCenter = QtCore.Qt.AlignmentFlag.AlignHCenter
     QtAlignVCenter = QtCore.Qt.AlignmentFlag.AlignVCenter
 
-CE_MenuItem = getattr(QtWidgets.QStyle.ControlElement, 'CE_MenuItem', getattr(QtWidgets.QStyle, 'CE_MenuItem', 14))
-CT_MenuItem = getattr(QtWidgets.QStyle.ContentsType, 'CT_MenuItem', getattr(QtWidgets.QStyle, 'CT_MenuItem', 3))
-PM_SmallIconSize = getattr(QtWidgets.QStyle.PixelMetric, 'PM_SmallIconSize', getattr(QtWidgets.QStyle, 'PM_SmallIconSize', 13))
-PM_MenuHMargin = getattr(QtWidgets.QStyle.PixelMetric, 'PM_MenuHMargin', getattr(QtWidgets.QStyle, 'PM_MenuHMargin', 4))
-State_Selected = getattr(QtWidgets.QStyle.StateFlag, 'State_Selected', getattr(QtWidgets.QStyle, 'State_Selected', 1))
 NoPen = getattr(QtCore.Qt.PenStyle, 'NoPen', getattr(QtCore.Qt, 'NoPen', 0))
 SolidLine = getattr(QtCore.Qt.PenStyle, 'SolidLine', getattr(QtCore.Qt, 'SolidLine', 1))
 NoBrush = getattr(QtCore.Qt.BrushStyle, 'NoBrush', getattr(QtCore.Qt, 'NoBrush', 0))
@@ -250,48 +288,6 @@ TextAntialiasingHint = getattr(QtGui.QPainter.RenderHint, 'TextAntialiasing', ge
 FontWeightBold = getattr(QtGui.QFont.Weight, 'Bold', getattr(QtGui.QFont, 'Bold', 75))
 OpenModeWriteOnly = getattr(QtCore.QIODevice.OpenModeFlag, 'WriteOnly', getattr(QtCore.QIODevice, 'WriteOnly', 2))
 ImageFormatRGBA8888 = getattr(QtGui.QImage.Format, 'Format_RGBA8888', getattr(QtGui.QImage, 'Format_RGBA8888', 17))
-
-class RichMenuStyle(QtWidgets.QProxyStyle):
-    def sizeFromContents(self, ct, opt, size, widget=None):
-        sz = super().sizeFromContents(ct, opt, size, widget)
-        if ct == CT_MenuItem and opt and hasattr(opt, 'text') and opt.text.startswith('<html>'):
-            doc = QtGui.QTextDocument()
-            doc.setDefaultFont(opt.font)
-            doc.setHtml(opt.text)
-            extra_w = int(doc.idealWidth()) - opt.fontMetrics.horizontalAdvance(opt.text)
-            if extra_w > 0:
-                sz.setWidth(sz.width() + extra_w)
-        return sz
-
-    def drawControl(self, element, opt, painter, widget=None):
-        if element == CE_MenuItem and opt.text.startswith('<html>'):
-            raw_html = opt.text
-            copy_opt = QtWidgets.QStyleOptionMenuItem(opt)
-            copy_opt.text = ''
-            super().drawControl(element, copy_opt, painter, widget)
-            
-            doc = QtGui.QTextDocument()
-            doc.setDefaultFont(opt.font)
-            
-            is_selected = bool(opt.state & State_Selected)
-            text_color = opt.palette.color(QtGui.QPalette.ColorGroup.Active, QtGui.QPalette.ColorRole.HighlightedText if is_selected else QtGui.QPalette.ColorRole.WindowText).name()
-            doc.setDefaultStyleSheet(f'* {{ color: {text_color}; }}')
-            doc.setHtml(raw_html)
-            
-            icon_size = self.pixelMetric(PM_SmallIconSize, opt, widget)
-            if icon_size <= 0:
-                icon_size = 16
-            h_margin = self.pixelMetric(PM_MenuHMargin, opt, widget)
-            spacing = 8
-            text_x = opt.rect.x() + h_margin + icon_size + spacing
-            text_y = opt.rect.y() + (opt.rect.height() - doc.size().height()) / 2
-            
-            painter.save()
-            painter.translate(text_x, text_y)
-            doc.drawContents(painter)
-            painter.restore()
-            return
-        super().drawControl(element, opt, painter, widget)
 
 
 _SNI_XML = """
@@ -451,6 +447,7 @@ class NativeStatusNotifierTray(QtCore.QObject):
         self._last_node_props = {}
 
         self._bus = None
+        self._ctx = None
         self._loop = None
         self._thread = None
         self._sni_reg_id = 0
@@ -559,11 +556,17 @@ class NativeStatusNotifierTray(QtCore.QObject):
             else:
                 rev = None
 
-        if self._bus is not None and self._loop is not None:
+        if self._ctx is not None and self._bus is not None and self._loop is not None:
             if rev is not None:
-                GLib.idle_add(self._emit_menu_updated, rev)
+                self._post_to_dbus_thread(self._emit_menu_updated, rev)
             elif updated_items or removed_items:
-                GLib.idle_add(self._emit_items_properties_updated, updated_items, removed_items)
+                self._post_to_dbus_thread(self._emit_items_properties_updated, updated_items, removed_items)
+
+    def _post_to_dbus_thread(self, fn, *args):
+        """Schedule a one-shot callback on the SNI D-Bus thread's GLib.MainContext."""
+        ctx = self._ctx
+        if ctx is not None:
+            ctx.invoke_full(GLib.PRIORITY_DEFAULT, fn, *args)
 
     def show(self):
         if self._thread is not None:
@@ -612,11 +615,18 @@ class NativeStatusNotifierTray(QtCore.QObject):
                 pass
             return False
 
-        GLib.idle_add(_send_notification)
+        self._post_to_dbus_thread(_send_notification)
 
     def cleanup(self):
         if self._loop is not None and self._loop.is_running():
-            GLib.idle_add(self._loop.quit)
+            def _quit_loop():
+                if self._loop is not None:
+                    self._loop.quit()
+                return False
+
+            self._post_to_dbus_thread(_quit_loop)
+        if self._thread is not None and self._thread.is_alive() and threading.current_thread() is not self._thread:
+            self._thread.join(timeout=1.0)
 
     def _on_menu_item_triggered(self, item_id):
         with self._lock:
@@ -641,7 +651,7 @@ class NativeStatusNotifierTray(QtCore.QObject):
                 pass
             return False
 
-        GLib.idle_add(_emit)
+        self._post_to_dbus_thread(_emit)
 
     def _emit_menu_updated(self, revision):
         try:
@@ -673,6 +683,7 @@ class NativeStatusNotifierTray(QtCore.QObject):
     def _run_dbus_loop(self, ready):
         ctx = GLib.MainContext.new()
         ctx.push_thread_default()
+        self._ctx = ctx
         self._loop = GLib.MainLoop.new(ctx, False)
         try:
             self._bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
@@ -704,8 +715,13 @@ class NativeStatusNotifierTray(QtCore.QObject):
         if self._bus is not None:
             if self._sni_reg_id:
                 self._bus.unregister_object(self._sni_reg_id)
+                self._sni_reg_id = 0
             if self._menu_reg_id:
                 self._bus.unregister_object(self._menu_reg_id)
+                self._menu_reg_id = 0
+        self._bus = None
+        self._loop = None
+        self._ctx = None
         ctx.pop_thread_default()
 
     def _handle_sni_prop(self, _conn, _sender, _path, _iface, prop):
@@ -1320,12 +1336,13 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
         # Load programmatic style (0=solid, 1=segmented, 2=minimalist, 3=capsule, 4=gradient, 5=ring)
         self.programmatic_style = _clamp(self.settings.value("programmatic_style", 0, type=int), 0, 5)
 
-        # Set Breeze or Fusion style with RichMenuStyle proxy
+        # Set Breeze or Fusion native widget style
         if "Breeze" in QtWidgets.QStyleFactory.keys():
             base_style = QtWidgets.QStyleFactory.create("Breeze")
         else:
             base_style = QtWidgets.QStyleFactory.create("Fusion")
-        self.setStyle(RichMenuStyle(base_style))
+        if base_style is not None:
+            self.setStyle(base_style)
 
 
         # State variables
@@ -1501,6 +1518,11 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
         self.time_left_action = QActionClass("Calculating time left...", self.menu)
         self.time_left_action.setIcon(QtGui.QIcon.fromTheme("preferences-system-time", QtGui.QIcon.fromTheme("clock")))
         self.menu.addAction(self.time_left_action)
+
+        self.drain_rate_action = QActionClass("--%/hr (--)", self.menu)
+        self.drain_rate_action.setIcon(QtGui.QIcon.fromTheme("utilities-system-monitor", QtGui.QIcon.fromTheme("preferences-system-time")))
+        self.drain_rate_action.setVisible(False)
+        self.menu.addAction(self.drain_rate_action)
         
         self.state_action = QActionClass("Charging", self.menu)
         self.state_action.setIcon(QtGui.QIcon.fromTheme("battery-charging", QtGui.QIcon.fromTheme("weather-storm")))
@@ -1596,6 +1618,7 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
         
         self.worker = QueryWorker(self.query_script)
         self.worker.result_ready.connect(self.handle_query_result)
+        self.worker.finished.connect(self.worker.deleteLater)
         self.worker.start()
 
     def handle_query_result(self, result):
@@ -1672,6 +1695,8 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
             self.status_action.setIcon(self.get_battery_status_icon(last_seen_pct, False))
             if hasattr(self, 'time_left_action'):
                 self.time_left_action.setVisible(False)
+            if hasattr(self, 'drain_rate_action'):
+                self.drain_rate_action.setVisible(False)
             if hasattr(self, 'state_action'):
                 self.state_action.setVisible(False)
             if hasattr(self, 'time_on_battery_action'):
@@ -1713,6 +1738,8 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
                     charge_est_suffix = f" (~{charge_str} to full est.)"
                 else:
                     self.time_left_action.setVisible(False)
+            if hasattr(self, 'drain_rate_action'):
+                self.drain_rate_action.setVisible(False)
 
             if self.charge_start_time > 0.0:
                 chg_elapsed = max(0.0, time.time() - self.charge_start_time)
@@ -1734,7 +1761,6 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
         if hasattr(self, 'state_action'):
             self.state_action.setVisible(False)
 
-        estimate = self.estimate_hours_left(percentage)
         rate_val, _ = estimate_discharge_rate(
             self.battery_history,
             percentage,
@@ -1742,6 +1768,7 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
             self.cycle_start_percent,
             self.learned_drain_rate,
         )
+        estimate = self.estimate_hours_left(percentage, rate=rate_val)
         clean_estimate = estimate.strip().strip("()")
         if hasattr(self, 'time_left_action'):
             if clean_estimate:
@@ -1750,6 +1777,17 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
             else:
                 self.time_left_action.setText("Estimating time left...")
                 self.time_left_action.setVisible(True)
+
+        recent_rate = estimate_recent_window_rate(
+            self.battery_history,
+            percentage,
+            self.cycle_active_seconds,
+            window_hours=2.0,
+        )
+        recent_str = f"{recent_rate:.2f}%/hr" if recent_rate is not None else "--"
+        if hasattr(self, 'drain_rate_action'):
+            self.drain_rate_action.setText(f"{rate_val:.2f}%/hr ({recent_str})")
+            self.drain_rate_action.setVisible(True)
 
         if self.last_charged_time > 0.0:
             elapsed = max(0.0, time.time() - self.last_charged_time)
@@ -1762,7 +1800,7 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
             self.time_on_battery_action.setIcon(QtGui.QIcon.fromTheme("document-open-recent", QtGui.QIcon.fromTheme("preferences-system-time")))
 
         self.tray_icon.setToolTip(
-            f"{self.device_name}\nCharge: {percentage}%{estimate}\n{on_batt_text}\nDrain Rate: ~{rate_val:.2f}%/hr"
+            f"{self.device_name}\nCharge: {percentage}%{estimate}\n{on_batt_text}\nDrain Rate: ~{rate_val:.2f}%/hr ({recent_str})"
         )
         if hasattr(self.tray_icon, "sync_menu"):
             self.tray_icon.sync_menu()
@@ -1993,17 +2031,20 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
             parts.append(f"{minutes}m")
         return " ".join(parts)
 
-    def estimate_hours_left(self, current_percentage):
+    def estimate_hours_left(self, current_percentage, rate=None):
         if self.is_charging:
             return ""
 
-        effective_rate, _ = estimate_discharge_rate(
-            self.battery_history,
-            current_percentage,
-            getattr(self, "cycle_active_seconds", 0.0),
-            getattr(self, "cycle_start_percent", current_percentage),
-            getattr(self, "learned_drain_rate", DEFAULT_DRAIN_RATE),
-        )
+        if rate is None:
+            effective_rate, _ = estimate_discharge_rate(
+                self.battery_history,
+                current_percentage,
+                getattr(self, "cycle_active_seconds", 0.0),
+                getattr(self, "cycle_start_percent", current_percentage),
+                getattr(self, "learned_drain_rate", DEFAULT_DRAIN_RATE),
+            )
+        else:
+            effective_rate = rate
         hours = max(0, current_percentage) / effective_rate
         time_str = self.format_duration(hours * 3600.0, round_for_estimate=True)
         return f" (~{time_str} left est.)"
@@ -2207,7 +2248,7 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
             painter.drawLine(center_x - 5, center_y, center_x + 5, center_y)
             painter.drawLine(center_x, center_y - 5, center_x, center_y + 5)
             
-        elif show_text and self.query_success:
+        elif show_text and self.has_valid_data:
             # Draw percentage numbers inside the battery shell
             font = QtGui.QFont("Inter", 8, FontWeightBold)
             painter.setFont(font)

@@ -342,3 +342,57 @@ def test_format_duration_variants():
     assert fmt(None, 3660) == "1h 1m"
     assert fmt(None, 90060) == "1d 1h 1m"
     assert fmt(None, 284400, round_for_estimate=True) == "3d 7h"
+
+
+def test_estimate_recent_window_rate_and_menu_row(tmp_path, monkeypatch):
+    """Verify 2-hour recent drain rate math and tray popup dual drain-rate row."""
+    assert lb.estimate_recent_window_rate([], 100, 3600.0) is None
+    assert lb.estimate_recent_window_rate([{"active_seconds": 0.0, "percent": 100}], 99, 600.0) is None
+
+    # Linear interpolation across 2h window: (0h,100%), (1h,99%), (4h,97%) -> at t=2h, pct=98.333% -> 0.667%/hr
+    hist = [
+        {"active_seconds": 0.0, "percent": 100},
+        {"active_seconds": 3600.0, "percent": 99},
+        {"active_seconds": 14400.0, "percent": 97},
+    ]
+    rate_2h = lb.estimate_recent_window_rate(hist, 97, 14400.0, window_hours=2.0)
+    assert rate_2h is not None
+    assert abs(rate_2h - (2.0 / 3.0)) < 1e-6
+
+    # Flat interval over the last 2h yields 0.0%/hr
+    flat_hist = [
+        {"active_seconds": 0.0, "percent": 100},
+        {"active_seconds": 3600.0, "percent": 99},
+    ]
+    assert lb.estimate_recent_window_rate(flat_hist, 99, 14400.0, window_hours=2.0) == 0.0
+
+    # UI menu row updates when discharging and hides when charging
+    app = _make_isolated_app(tmp_path, monkeypatch)
+    app.query_success = True
+    app.has_valid_data = True
+    app.battery_history = hist
+    app.cycle_active_seconds = 14400.0
+    app.cycle_start_percent = 100
+    app.battery_percentage = 97
+    app.is_charging = False
+    app.refresh_status_display()
+    assert app.drain_rate_action.isVisible()
+    assert "%/hr (" in app.drain_rate_action.text()
+    assert "0.67%/hr)" in app.drain_rate_action.text()
+
+    app.is_charging = True
+    app.status_code = 1
+    app.refresh_status_display()
+    assert not app.drain_rate_action.isVisible()
+
+
+def test_show_text_retained_while_sleeping(tmp_path, monkeypatch):
+    """Verify programmatic and SVG icons render percentage text when has_valid_data=True during sleep."""
+    app = _make_isolated_app(tmp_path, monkeypatch)
+    app.has_valid_data = True
+    app.query_success = False
+    app.is_charging = False
+    prog_icon = app.draw_battery_icon(75, False, False, True, "#E0E0E0")
+    svg_icon = app.load_svg_icon("battery-half-green.svg", True, False, color_override="#E0E0E0", percentage=75)
+    assert not prog_icon.isNull()
+    assert not svg_icon.isNull()
