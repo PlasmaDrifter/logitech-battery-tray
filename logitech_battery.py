@@ -28,7 +28,7 @@ except Exception:
     _HAS_GIO_DBUS = False
 
 
-__version__ = "1.1.8"
+__version__ = "1.1.9"
 
 MIN_DRAIN_RATE = 0.10
 MAX_DRAIN_RATE = 4.0
@@ -273,10 +273,19 @@ except ImportError:
 # Alignments and painter enum cross-compatibility definitions
 if QtVariant == "PyQt5":
     QtAlignHCenter = QtCore.Qt.AlignHCenter
+    QtAlignLeft = QtCore.Qt.AlignLeft
+    QtAlignRight = QtCore.Qt.AlignRight
     QtAlignVCenter = QtCore.Qt.AlignVCenter
 else:
     QtAlignHCenter = QtCore.Qt.AlignmentFlag.AlignHCenter
+    QtAlignLeft = QtCore.Qt.AlignmentFlag.AlignLeft
+    QtAlignRight = QtCore.Qt.AlignmentFlag.AlignRight
     QtAlignVCenter = QtCore.Qt.AlignmentFlag.AlignVCenter
+
+HLineShape = getattr(QtWidgets.QFrame.Shape, 'HLine', getattr(QtWidgets.QFrame, 'HLine', 4))
+SunkenShadow = getattr(QtWidgets.QFrame.Shadow, 'Sunken', getattr(QtWidgets.QFrame, 'Sunken', 0x0030))
+SliderTicksBelow = getattr(QtWidgets.QSlider.TickPosition, 'TicksBelow', getattr(QtWidgets.QSlider, 'TicksBelow', 2))
+HorizontalOrient = getattr(QtCore.Qt.Orientation, 'Horizontal', getattr(QtCore.Qt, 'Horizontal', 1))
 
 NoPen = getattr(QtCore.Qt.PenStyle, 'NoPen', getattr(QtCore.Qt, 'NoPen', 0))
 SolidLine = getattr(QtCore.Qt.PenStyle, 'SolidLine', getattr(QtCore.Qt, 'SolidLine', 1))
@@ -889,9 +898,10 @@ class SettingsDialog(QtWidgets.QDialog):
     def __init__(self, parent=None, app_instance=None):
         super().__init__(parent)
         self.app = app_instance
-        self.setWindowTitle("Preferences")
+        self.setWindowTitle("Preferences — Logitech Battery")
         self.setWindowIcon(QtGui.QIcon.fromTheme("input-mouse"))
-        self.setMinimumWidth(340)
+        self.setMinimumWidth(460)
+        self._refresh_worker = None
 
         self._initial_snapshot = {
             "charged_threshold": getattr(self.app, "charged_threshold", 95),
@@ -917,123 +927,47 @@ class SettingsDialog(QtWidgets.QDialog):
         }
         
         layout = QtWidgets.QVBoxLayout(self)
-        form = QtWidgets.QFormLayout()
-        
+        self.tabs = QtWidgets.QTabWidget()
+
+        # --- Tab 1: General & Alerts ---
+        tab_general = QtWidgets.QWidget()
+        gen_layout = QtWidgets.QVBoxLayout(tab_general)
+        gen_layout.setSpacing(10)
+
+        thresh_box = QtWidgets.QGroupBox("Battery Thresholds && Notifications")
+        thresh_form = QtWidgets.QFormLayout(thresh_box)
+        thresh_form.setSpacing(8)
+
         self.charged_spin = QtWidgets.QSpinBox()
         self.charged_spin.setRange(80, 100)
         self.charged_spin.setValue(getattr(self.app, "charged_threshold", 95))
         self.charged_spin.setSuffix(" %")
-        self.charged_spin.setFixedWidth(72)
+        self.charged_spin.setFixedWidth(74)
         self.charged_spin.valueChanged.connect(self.on_thresholds_changed)
-        
+
         self.warning_spin = QtWidgets.QSpinBox()
         self.warning_spin.setRange(2, 99)
         self.warning_spin.setValue(self.app.warning_threshold)
         self.warning_spin.setSuffix(" %")
-        self.warning_spin.setFixedWidth(72)
-        
+        self.warning_spin.setFixedWidth(74)
+
         self.critical_spin = QtWidgets.QSpinBox()
         self.critical_spin.setRange(1, 98)
         self.critical_spin.setValue(self.app.critical_threshold)
         self.critical_spin.setSuffix(" %")
-        self.critical_spin.setFixedWidth(72)
-        
+        self.critical_spin.setFixedWidth(74)
+
         self.warning_spin.valueChanged.connect(self.on_thresholds_changed)
         self.critical_spin.valueChanged.connect(self.on_thresholds_changed)
-        
-        self.layout_combo = QtWidgets.QComboBox()
-        self.layout_combo.addItems(["Vertical Layout", "Horizontal Layout"])
-        self.layout_combo.setCurrentIndex(1 if self.app.horizontal_layout else 0)
-        
-        self.source_combo = QtWidgets.QComboBox()
-        self.source_combo.addItems(["Programmatic Drawing", "Colored SVG Icons"])
-        self.source_combo.setCurrentIndex(self.app.icon_style)
-        
-        self.theme_combo = QtWidgets.QComboBox()
-        self.theme_combo.addItems([
-            "Dynamic Colors (Green -> Blue -> Orange -> Red)",
-            "Amber", "Blue", "Cyan", "Green", "Indigo", 
-            "Lime", "Orange", "Pink", "Purple", "Red", "Teal", "Yellow"
-        ])
-        self.theme_combo.setCurrentIndex(self.app.colored_theme)
-        
-        self.prog_style_combo = QtWidgets.QComboBox()
-        self.prog_style_combo.addItems([
-            "Solid Continuous", 
-            "Segmented (3 Blocks)", 
-            "Minimalist Outline", 
-            "Rounded Capsule",
-            "Rainbow Gradient",
-            "Circular Ring Gauge"
-        ])
-        self.prog_style_combo.setCurrentIndex(self.app.programmatic_style)
-        
-        self.source_combo.currentIndexChanged.connect(self.update_theme_combo_state)
-        self.interval_combo = QtWidgets.QComboBox()
-        self.interval_combo.addItems(["5 Seconds", "10 Seconds", "30 Seconds", "60 Seconds"])
-        interval_map = {5: 0, 10: 1, 30: 2, 60: 3}
-        self.interval_combo.setCurrentIndex(interval_map.get(self.app.poll_interval, 1))
-        
-        self.text_check = QtWidgets.QCheckBox("Show Percentage Text")
-        self.text_check.setChecked(self.app.show_text)
-        
-        self.autostart_check = QtWidgets.QCheckBox("Start on Boot")
-        self.autostart_check.setChecked(self.app.autostart_enabled)
-        
-        # Connect layout combos for instant visual previews without persisting until OK
-        self.layout_combo.currentIndexChanged.connect(self.preview_settings)
-        self.source_combo.currentIndexChanged.connect(self.preview_settings)
-        self.theme_combo.currentIndexChanged.connect(self.preview_settings)
-        self.prog_style_combo.currentIndexChanged.connect(self.preview_settings)
-        self.text_check.toggled.connect(self.preview_settings)
-        
-        self.color_normal_val = self.app.color_normal
-        self.color_warning_val = self.app.color_warning
-        self.color_critical_val = self.app.color_critical
-        self.color_charging_val = self.app.color_charging
-        self.color_empty_val = getattr(self.app, "color_empty", "#FFFFFF")
-
-        self.btn_color_normal = QtWidgets.QPushButton(self.color_normal_val)
-        self.btn_color_warning = QtWidgets.QPushButton(self.color_warning_val)
-        self.btn_color_critical = QtWidgets.QPushButton(self.color_critical_val)
-        self.btn_color_charging = QtWidgets.QPushButton(self.color_charging_val)
-        self.btn_color_empty = QtWidgets.QPushButton(self.color_empty_val)
-
-        self.update_btn_style(self.btn_color_normal, self.color_normal_val)
-        self.update_btn_style(self.btn_color_warning, self.color_warning_val)
-        self.update_btn_style(self.btn_color_critical, self.color_critical_val)
-        self.update_btn_style(self.btn_color_charging, self.color_charging_val)
-        self.update_btn_style(self.btn_color_empty, self.color_empty_val)
-
-        self.btn_color_normal.clicked.connect(lambda: self.pick_color("color_normal_val", self.btn_color_normal))
-        self.btn_color_warning.clicked.connect(lambda: self.pick_color("color_warning_val", self.btn_color_warning))
-        self.btn_color_critical.clicked.connect(lambda: self.pick_color("color_critical_val", self.btn_color_critical))
-        self.btn_color_charging.clicked.connect(lambda: self.pick_color("color_charging_val", self.btn_color_charging))
-        self.btn_color_empty.clicked.connect(lambda: self.pick_color("color_empty_val", self.btn_color_empty))
-
-        self.icon_scale_spin = QtWidgets.QSpinBox()
-        self.icon_scale_spin.setRange(70, 140)
-        self.icon_scale_spin.setValue(self.app.icon_scale)
-        self.icon_scale_spin.setSuffix(" %")
-        self.icon_scale_spin.setSingleStep(5)
-        self.icon_scale_spin.setFixedWidth(85)
-        self.icon_scale_spin.valueChanged.connect(self.preview_settings)
-
-        self.track_opacity_slider = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
-        self.track_opacity_slider.setRange(0, 100)
-        self.track_opacity_slider.setValue(getattr(self.app, "track_opacity", 25))
-        self.track_opacity_slider.setTickPosition(QtWidgets.QSlider.TickPosition.TicksBelow)
-        self.track_opacity_slider.setTickInterval(10)
-        self.track_opacity_slider.valueChanged.connect(self.preview_settings)
 
         self.notify_charged_check = QtWidgets.QCheckBox("Notify")
         self.notify_charged_check.setToolTip("Show notification when battery reaches full charge threshold")
         self.notify_charged_check.setChecked(getattr(self.app, "notify_charged", True))
-        
+
         self.notify_warn_check = QtWidgets.QCheckBox("Notify")
         self.notify_warn_check.setToolTip("Show notification when battery drops to warning threshold")
         self.notify_warn_check.setChecked(getattr(self.app, "notify_warning", True))
-        
+
         self.notify_crit_check = QtWidgets.QCheckBox("Notify")
         self.notify_crit_check.setToolTip("Show notification when battery drops to critical threshold")
         self.notify_crit_check.setChecked(getattr(self.app, "notify_critical", True))
@@ -1041,7 +975,7 @@ class SettingsDialog(QtWidgets.QDialog):
         charged_layout = QtWidgets.QHBoxLayout()
         charged_layout.addWidget(self.charged_spin)
         charged_layout.addWidget(self.notify_charged_check)
-        
+
         self.tip_btn = QtWidgets.QToolButton()
         self.tip_btn.setIcon(QtGui.QIcon.fromTheme("help-about", QtGui.QIcon.fromTheme("dialog-information")))
         self.tip_btn.setToolTip("Click to view Full Charge Threshold Tip")
@@ -1060,35 +994,255 @@ class SettingsDialog(QtWidgets.QDialog):
         crit_layout.addWidget(self.notify_crit_check)
         crit_layout.addStretch()
 
-        form.addRow("Full Charge Threshold:", charged_layout)
-        form.addRow("Warning (Orange) Threshold:", warn_layout)
-        form.addRow("Critical (Red) Threshold:", crit_layout)
-        form.addRow("Tray Icon Visual Zoom:", self.icon_scale_spin)
-        form.addRow("Normal Level Color:", self.btn_color_normal)
-        form.addRow("Warning Level Color:", self.btn_color_warning)
-        form.addRow("Critical Level Color:", self.btn_color_critical)
-        form.addRow("Charging State Color:", self.btn_color_charging)
-        
-        empty_track_layout = QtWidgets.QHBoxLayout()
-        empty_track_layout.addWidget(self.btn_color_empty)
-        lbl_empty_note = QtWidgets.QLabel("(Circular Ring Gauge only)")
-        lbl_empty_note.setStyleSheet("color: #777777; font-size: 8.5pt;")
-        empty_track_layout.addWidget(lbl_empty_note)
-        empty_track_layout.addStretch()
+        thresh_form.addRow("Full Charge:", charged_layout)
+        thresh_form.addRow("Warning (Orange):", warn_layout)
+        thresh_form.addRow("Critical (Red):", crit_layout)
+        gen_layout.addWidget(thresh_box)
+
+        beh_box = QtWidgets.QGroupBox("Monitoring && Startup")
+        beh_form = QtWidgets.QFormLayout(beh_box)
+        beh_form.setSpacing(8)
+
+        self.interval_combo = QtWidgets.QComboBox()
+        self.interval_combo.addItems(["5 Seconds", "10 Seconds", "30 Seconds", "60 Seconds"])
+        interval_map = {5: 0, 10: 1, 30: 2, 60: 3}
+        self.interval_combo.setCurrentIndex(interval_map.get(self.app.poll_interval, 1))
+
+        self.autostart_check = QtWidgets.QCheckBox("Start monitor automatically on login")
+        self.autostart_check.setChecked(self.app.autostart_enabled)
+
+        beh_form.addRow("Update Interval:", self.interval_combo)
+        beh_form.addRow("", self.autostart_check)
+        gen_layout.addWidget(beh_box)
+        gen_layout.addStretch()
+
+        # --- Tab 2: Appearance ---
+        tab_appearance = QtWidgets.QWidget()
+        app_layout = QtWidgets.QVBoxLayout(tab_appearance)
+        app_layout.setSpacing(10)
+
+        icon_box = QtWidgets.QGroupBox("Tray Icon")
+        icon_form = QtWidgets.QFormLayout(icon_box)
+        icon_form.setSpacing(8)
+
+        self.layout_combo = QtWidgets.QComboBox()
+        self.layout_combo.addItems(["Vertical Layout", "Horizontal Layout"])
+        self.layout_combo.setCurrentIndex(1 if self.app.horizontal_layout else 0)
+
+        self.source_combo = QtWidgets.QComboBox()
+        self.source_combo.addItems(["Programmatic Drawing", "Colored SVG Icons"])
+        self.source_combo.setCurrentIndex(self.app.icon_style)
+
+        self.theme_combo = QtWidgets.QComboBox()
+        self.theme_combo.addItems([
+            "Dynamic Colors (Green -> Blue -> Orange -> Red)",
+            "Amber", "Blue", "Cyan", "Green", "Indigo",
+            "Lime", "Orange", "Pink", "Purple", "Red", "Teal", "Yellow"
+        ])
+        self.theme_combo.setCurrentIndex(self.app.colored_theme)
+
+        self.prog_style_combo = QtWidgets.QComboBox()
+        self.prog_style_combo.addItems([
+            "Solid Continuous",
+            "Segmented (3 Blocks)",
+            "Minimalist Outline",
+            "Rounded Capsule",
+            "Rainbow Gradient",
+            "Circular Ring Gauge"
+        ])
+        self.prog_style_combo.setCurrentIndex(self.app.programmatic_style)
+        self.source_combo.currentIndexChanged.connect(self.update_theme_combo_state)
+
+        self.icon_scale_spin = QtWidgets.QSpinBox()
+        self.icon_scale_spin.setRange(70, 140)
+        self.icon_scale_spin.setValue(self.app.icon_scale)
+        self.icon_scale_spin.setSuffix(" %")
+        self.icon_scale_spin.setSingleStep(5)
+        self.icon_scale_spin.setFixedWidth(78)
+
+        self.text_check = QtWidgets.QCheckBox("Show Percentage Text")
+        self.text_check.setChecked(self.app.show_text)
+
+        scale_row = QtWidgets.QHBoxLayout()
+        scale_row.addWidget(self.icon_scale_spin)
+        scale_row.addWidget(self.text_check)
+        scale_row.addStretch()
+
+        self.layout_combo.currentIndexChanged.connect(self.preview_settings)
+        self.source_combo.currentIndexChanged.connect(self.preview_settings)
+        self.theme_combo.currentIndexChanged.connect(self.preview_settings)
+        self.prog_style_combo.currentIndexChanged.connect(self.preview_settings)
+        self.text_check.toggled.connect(self.preview_settings)
+        self.icon_scale_spin.valueChanged.connect(self.preview_settings)
+
+        icon_form.addRow("Icon Source:", self.source_combo)
+        icon_form.addRow("Orientation:", self.layout_combo)
+        icon_form.addRow("Programmatic Style:", self.prog_style_combo)
+        icon_form.addRow("SVG Color Theme:", self.theme_combo)
+        icon_form.addRow("Visual Scale:", scale_row)
+        app_layout.addWidget(icon_box)
+
+        color_box = QtWidgets.QGroupBox("State Colors")
+        color_grid = QtWidgets.QGridLayout(color_box)
+        color_grid.setHorizontalSpacing(10)
+        color_grid.setVerticalSpacing(8)
+        color_grid.setColumnMinimumWidth(2, 74)
+        color_grid.setColumnStretch(4, 1)
+
+        self.color_normal_val = self.app.color_normal
+        self.color_warning_val = self.app.color_warning
+        self.color_critical_val = self.app.color_critical
+        self.color_charging_val = self.app.color_charging
+        self.color_empty_val = getattr(self.app, "color_empty", "#FFFFFF")
+
+        self.btn_color_normal = QtWidgets.QPushButton(self.color_normal_val)
+        self.btn_color_warning = QtWidgets.QPushButton(self.color_warning_val)
+        self.btn_color_critical = QtWidgets.QPushButton(self.color_critical_val)
+        self.btn_color_charging = QtWidgets.QPushButton(self.color_charging_val)
+        self.btn_color_empty = QtWidgets.QPushButton(self.color_empty_val)
+
+        for btn, val in (
+            (self.btn_color_normal, self.color_normal_val),
+            (self.btn_color_warning, self.color_warning_val),
+            (self.btn_color_critical, self.color_critical_val),
+            (self.btn_color_charging, self.color_charging_val),
+            (self.btn_color_empty, self.color_empty_val),
+        ):
+            self.update_btn_style(btn, val)
+            btn.setFixedWidth(92)
+
+        self.btn_color_normal.clicked.connect(lambda: self.pick_color("color_normal_val", self.btn_color_normal))
+        self.btn_color_warning.clicked.connect(lambda: self.pick_color("color_warning_val", self.btn_color_warning))
+        self.btn_color_critical.clicked.connect(lambda: self.pick_color("color_critical_val", self.btn_color_critical))
+        self.btn_color_charging.clicked.connect(lambda: self.pick_color("color_charging_val", self.btn_color_charging))
+        self.btn_color_empty.clicked.connect(lambda: self.pick_color("color_empty_val", self.btn_color_empty))
+
+        lbl_align_l = QtAlignLeft | QtAlignVCenter
+        lbl_align_r = QtAlignRight | QtAlignVCenter
+        btn_align_l = QtAlignLeft | QtAlignVCenter
+        color_grid.addWidget(QtWidgets.QLabel("Normal:", alignment=lbl_align_l), 0, 0)
+        color_grid.addWidget(self.btn_color_normal, 0, 1, btn_align_l)
+        color_grid.addWidget(QtWidgets.QLabel("Charging:", alignment=lbl_align_r), 0, 2)
+        color_grid.addWidget(self.btn_color_charging, 0, 3, btn_align_l)
+
+        color_grid.addWidget(QtWidgets.QLabel("Warning:", alignment=lbl_align_l), 1, 0)
+        color_grid.addWidget(self.btn_color_warning, 1, 1, btn_align_l)
+        color_grid.addWidget(QtWidgets.QLabel("Critical:", alignment=lbl_align_r), 1, 2)
+        color_grid.addWidget(self.btn_color_critical, 1, 3, btn_align_l)
+
+        sep = QtWidgets.QFrame()
+        sep.setFrameShape(HLineShape)
+        sep.setFrameShadow(SunkenShadow)
+        color_grid.addWidget(sep, 2, 0, 1, 5)
+
         self.btn_color_empty.setToolTip("Applies only to the Circular Ring Gauge icon style")
+        lbl_empty_note = QtWidgets.QLabel("(Circular Ring Gauge only)")
+        lbl_empty_note.setStyleSheet("color: #8f96a0; font-size: 8.5pt;")
+
+        self.track_opacity_slider = QtWidgets.QSlider(HorizontalOrient)
+        self.track_opacity_slider.setRange(0, 100)
+        self.track_opacity_slider.setValue(getattr(self.app, "track_opacity", 25))
+        self.track_opacity_slider.setTickPosition(SliderTicksBelow)
+        self.track_opacity_slider.setTickInterval(10)
         self.track_opacity_slider.setToolTip("Applies only to the Circular Ring Gauge icon style")
-        
-        form.addRow("Empty Track Color:", empty_track_layout)
-        form.addRow("Empty Track Opacity:", self.track_opacity_slider)
-        form.addRow("Icon Direction Style:", self.layout_combo)
-        form.addRow("Icon Source Set:", self.source_combo)
-        form.addRow("Programmatic Draw Style:", self.prog_style_combo)
-        form.addRow("Colored Icon Theme:", self.theme_combo)
-        form.addRow("Update Interval:", self.interval_combo)
-        form.addRow("", self.text_check)
-        form.addRow("", self.autostart_check)
-        
-        layout.addLayout(form)
+        self.lbl_track_opacity = QtWidgets.QLabel(f"{self.track_opacity_slider.value()} %")
+        self.lbl_track_opacity.setFixedWidth(36)
+        self.track_opacity_slider.valueChanged.connect(self.preview_settings)
+        self.track_opacity_slider.valueChanged.connect(lambda val: self.lbl_track_opacity.setText(f"{val} %"))
+
+        opacity_row = QtWidgets.QHBoxLayout()
+        opacity_row.addWidget(self.track_opacity_slider, 1)
+        opacity_row.addWidget(self.lbl_track_opacity)
+
+        color_grid.addWidget(QtWidgets.QLabel("Empty Track:", alignment=lbl_align_l), 3, 0)
+        color_grid.addWidget(self.btn_color_empty, 3, 1, btn_align_l)
+        color_grid.addWidget(lbl_empty_note, 3, 2, 1, 3)
+        color_grid.addWidget(QtWidgets.QLabel("Track Opacity:", alignment=lbl_align_l), 4, 0)
+        color_grid.addLayout(opacity_row, 4, 1, 1, 3)
+
+        app_layout.addWidget(color_box)
+        app_layout.addStretch()
+
+        # --- Tab 3: Mouse Profiles ---
+        tab_profiles = QtWidgets.QWidget()
+        prof_tab_layout = QtWidgets.QVBoxLayout(tab_profiles)
+        prof_tab_layout.setSpacing(10)
+
+        self.profiles_group = QtWidgets.QGroupBox("Onboard Profiles — Mouse Polling Rate")
+        hw_v = QtWidgets.QVBoxLayout(self.profiles_group)
+        hw_v.setSpacing(8)
+
+        self.profile_count_spin = QtWidgets.QSpinBox()
+        self.profile_count_spin.setFixedWidth(64)
+        self.profile_count_spin.valueChanged.connect(self._on_profile_count_changed)
+        self.lbl_profile_max = QtWidgets.QLabel("of 5")
+        self.active_profile_combo = QtWidgets.QComboBox()
+        self.refresh_profiles_btn = QtWidgets.QPushButton("Refresh")
+        self.refresh_profiles_btn.setIcon(QtGui.QIcon.fromTheme("view-refresh"))
+        self.refresh_profiles_btn.clicked.connect(self.refresh_mouse_profiles)
+
+        top_row = QtWidgets.QHBoxLayout()
+        top_row.addWidget(QtWidgets.QLabel("Profiles Available:"))
+        top_row.addWidget(self.profile_count_spin)
+        top_row.addWidget(self.lbl_profile_max)
+        top_row.addSpacing(10)
+        top_row.addWidget(QtWidgets.QLabel("Active:"))
+        top_row.addWidget(self.active_profile_combo, 1)
+        top_row.addWidget(self.refresh_profiles_btn)
+        hw_v.addLayout(top_row)
+
+        prof_sub = QtWidgets.QLabel(
+            "Assign each onboard profile's hardware polling rate (Hz):"
+        )
+        prof_sub.setStyleSheet("color: #9aa0a6; font-size: 8.5pt;")
+        hw_v.addWidget(prof_sub)
+
+        self.prof_form = QtWidgets.QFormLayout()
+        self.prof_form.setSpacing(7)
+        hw_v.addLayout(self.prof_form)
+
+        prof_note = QtWidgets.QLabel(
+            "Switching profiles from the tray's Onboard Profile menu applies immediately. "
+            "Use a lower polling rate (e.g. 250 Hz on Profile 1) for desktop battery life, "
+            "and 1000 Hz on a second profile (e.g. GAMES) for responsive play."
+        )
+        prof_note.setWordWrap(True)
+        prof_note.setStyleSheet("color: #9aa0a6; font-size: 8.5pt;")
+        hw_v.addWidget(prof_note)
+        prof_tab_layout.addWidget(self.profiles_group)
+
+        self.profiles_empty_widget = QtWidgets.QWidget()
+        empty_v = QtWidgets.QVBoxLayout(self.profiles_empty_widget)
+        self.profiles_empty_lbl = QtWidgets.QLabel(
+            "No onboard mouse profiles detected yet.\nWake your mouse and click Refresh to load hardware profiles."
+        )
+        self.profiles_empty_lbl.setWordWrap(True)
+        self.profiles_empty_lbl.setStyleSheet("color: #9aa0a6;")
+        self.refresh_empty_btn = QtWidgets.QPushButton("Refresh from Mouse")
+        self.refresh_empty_btn.setIcon(QtGui.QIcon.fromTheme("view-refresh"))
+        self.refresh_empty_btn.clicked.connect(self.refresh_mouse_profiles)
+        empty_btn_row = QtWidgets.QHBoxLayout()
+        empty_btn_row.addWidget(self.refresh_empty_btn)
+        empty_btn_row.addStretch()
+        empty_v.addWidget(self.profiles_empty_lbl)
+        empty_v.addLayout(empty_btn_row)
+        prof_tab_layout.addWidget(self.profiles_empty_widget)
+        prof_tab_layout.addStretch()
+
+        self.profile_rate_combos = {}
+        self.profile_row_labels = {}
+        self._slot_names = {}
+        self._initial_profile_snapshot = None
+        self._populate_profiles_tab()
+
+        self.tabs.addTab(tab_general, QtGui.QIcon.fromTheme("preferences-system"), "General && Alerts")
+        self.tabs.addTab(
+            tab_appearance,
+            QtGui.QIcon.fromTheme("preferences-desktop-theme", QtGui.QIcon.fromTheme("battery-full")),
+            "Appearance",
+        )
+        self.tabs.addTab(tab_profiles, QtGui.QIcon.fromTheme("input-mouse"), "Mouse Profiles")
+        layout.addWidget(self.tabs)
         
         if QtVariant == "PyQt5":
             OkButton = QtWidgets.QDialogButtonBox.Ok
@@ -1259,8 +1413,150 @@ class SettingsDialog(QtWidgets.QDialog):
         self.app.update_icon()
         super().reject()
 
+    def _populate_profiles_tab(self):
+        """Populate Tab 3 controls from self.app.profiles cleanly."""
+        while self.prof_form.rowCount() > 0:
+            self.prof_form.removeRow(0)
+        self.profile_rate_combos.clear()
+        self.profile_row_labels.clear()
+        self._slot_names.clear()
+        self._initial_profile_snapshot = None
+
+        app_profiles = list(getattr(self.app, "profiles", []) or [])
+        max_profiles = max(len(app_profiles), int(getattr(self.app, "profile_count", 0) or 0))
+        if app_profiles and max_profiles > 0:
+            dev_name = getattr(self.app, "device_name", "") or "Logitech Mouse"
+            self.profiles_group.setTitle(f"Onboard Profiles — Polling Rate ({dev_name})")
+            self.profiles_group.setVisible(True)
+            self.profiles_empty_widget.setVisible(False)
+
+            supported_rates = sorted(
+                list(getattr(self.app, "supported_report_rates", [1000, 500, 250, 125])),
+                reverse=True,
+            )
+            enabled_slots = [p["slot"] for p in app_profiles if p.get("enabled")]
+            init_enabled_count = max(1, len(enabled_slots))
+            init_active = getattr(self.app, "active_profile", 1) or 1
+
+            self.profile_count_spin.blockSignals(True)
+            self.profile_count_spin.setRange(1, max_profiles)
+            self.profile_count_spin.setValue(min(init_enabled_count, max_profiles))
+            self.profile_count_spin.blockSignals(False)
+            self.lbl_profile_max.setText(f"of {max_profiles}")
+
+            for p in app_profiles:
+                slot = int(p["slot"])
+                pname = p.get("name") or f"Profile {slot}"
+                self._slot_names[slot] = pname
+                combo = QtWidgets.QComboBox()
+                for hz in supported_rates:
+                    combo.addItem(f"{hz} Hz", hz)
+                rate_val = int(p.get("report_rate_hz", 1000))
+                idx = combo.findData(rate_val)
+                if idx >= 0:
+                    combo.setCurrentIndex(idx)
+                lbl_text = (
+                    f"Profile {slot} Polling Rate:"
+                    if pname == f"Profile {slot}"
+                    else f"Profile {slot} ({pname}) Polling Rate:"
+                )
+                lbl_widget = QtWidgets.QLabel(lbl_text)
+                self.profile_rate_combos[slot] = combo
+                self.profile_row_labels[slot] = lbl_widget
+                self.prof_form.addRow(lbl_widget, combo)
+
+            self._initial_profile_snapshot = {
+                "enabled_count": init_enabled_count,
+                "active_profile": init_active,
+                "rates": {int(p["slot"]): int(p.get("report_rate_hz", 1000)) for p in app_profiles},
+            }
+            self._on_profile_count_changed(self.profile_count_spin.value())
+            act_idx = self.active_profile_combo.findData(init_active)
+            if act_idx >= 0:
+                self.active_profile_combo.setCurrentIndex(act_idx)
+        else:
+            self.profiles_group.setVisible(False)
+            self.profiles_empty_widget.setVisible(True)
+
+    def refresh_mouse_profiles(self):
+        """Fetch current onboard profiles from the mouse asynchronously for Tab 3."""
+        if self._refresh_worker is not None:
+            try:
+                if self._refresh_worker.isRunning():
+                    return
+            except RuntimeError:
+                self._refresh_worker = None
+        self.refresh_profiles_btn.setEnabled(False)
+        self.refresh_empty_btn.setEnabled(False)
+        self.refresh_empty_btn.setText("Refreshing...")
+        worker = QueryWorker(self.app.query_script, args=("--get-profiles",), timeout_sec=6)
+        self._refresh_worker = worker
+        worker.result_ready.connect(self._on_profiles_refreshed)
+        worker.finished.connect(lambda w=worker: setattr(self, "_refresh_worker", None) if self._refresh_worker is w else None)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    def _on_profiles_refreshed(self, result):
+        """Handle completion of an asynchronous mouse profile reload in SettingsDialog."""
+        self.refresh_profiles_btn.setEnabled(True)
+        self.refresh_empty_btn.setEnabled(True)
+        self.refresh_empty_btn.setText("Refresh from Mouse")
+        if result.get("success", False):
+            self.app._update_profile_state(result)
+            self.app.sync_menu_states()
+            self._populate_profiles_tab()
+        else:
+            self.profiles_empty_lbl.setText(
+                f"Could not read onboard profiles: {result.get('error', 'Device not connected')}\nWake your mouse and click Refresh."
+            )
+
+    def _on_profile_count_changed(self, count):
+        """Enable per-profile rows up to `count` cleanly and refresh Active Profile dropdown."""
+        if not self.profile_rate_combos:
+            return
+        prev_active = self.active_profile_combo.currentData()
+        self.active_profile_combo.blockSignals(True)
+        self.active_profile_combo.clear()
+        for slot in sorted(self.profile_rate_combos):
+            active_slot = (slot <= count)
+            self.profile_rate_combos[slot].setEnabled(active_slot)
+            self.profile_row_labels[slot].setEnabled(active_slot)
+            if active_slot:
+                pname = self._slot_names.get(slot, f"Profile {slot}")
+                item_label = pname if pname == f"Profile {slot}" else f"{slot}: {pname}"
+                self.active_profile_combo.addItem(item_label, slot)
+        if prev_active is not None:
+            idx = self.active_profile_combo.findData(prev_active)
+            if idx >= 0:
+                self.active_profile_combo.setCurrentIndex(idx)
+        self.active_profile_combo.blockSignals(False)
+
     def save_settings(self):
         self.apply_settings(persist=True)
+        if self._initial_profile_snapshot is not None and self.profile_rate_combos:
+            new_count = self.profile_count_spin.value()
+            new_active = int(self.active_profile_combo.currentData() or 1)
+            new_rates = {
+                slot: int(combo.currentData())
+                for slot, combo in self.profile_rate_combos.items()
+            }
+            if (
+                new_count != self._initial_profile_snapshot["enabled_count"]
+                or new_active != self._initial_profile_snapshot["active_profile"]
+                or new_rates != self._initial_profile_snapshot["rates"]
+            ):
+                spec = {
+                    "active_profile": new_active,
+                    "profiles": [
+                        {
+                            "slot": slot,
+                            "enabled": (slot <= new_count),
+                            "report_rate_hz": new_rates[slot],
+                        }
+                        for slot in sorted(self.profile_rate_combos)
+                    ],
+                }
+                self.app.apply_hardware_profiles(spec)
         self.accept()
 
 
@@ -1366,9 +1662,12 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
         
         # Thread worker setup
         self.worker = None
-        self.rate_worker = None
+        self.hw_worker = None
         self.current_report_rate_hz = None
         self.supported_report_rates = [1000, 500, 250, 125]
+        self.active_profile = None
+        self.profile_count = 0
+        self.profiles = []
         
         # History and smart estimator setup
         try:
@@ -1550,6 +1849,21 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
         
         # 3. Controls Section
         self.menu.addSection("CONTROLS")
+
+        self.profile_menu = self.menu.addMenu("Onboard Profile")
+        self.profile_menu.setIcon(QtGui.QIcon.fromTheme("input-gaming", QtGui.QIcon.fromTheme("input-mouse")))
+        self.profile_group = QtGui.QActionGroup(self.profile_menu)
+        self.profile_actions = []
+        for slot in range(1, 6):
+            act = QActionClass(f"Profile {slot}", self.profile_menu)
+            act.setCheckable(True)
+            act.setChecked(False)
+            act.setVisible(False)
+            act.triggered.connect(lambda checked=False, s=slot: self.set_active_profile(s))
+            self.profile_group.addAction(act)
+            self.profile_menu.addAction(act)
+            self.profile_actions.append(act)
+        self.profile_menu.menuAction().setVisible(False)
         
         self.interval_menu = self.menu.addMenu("Update Interval")
         self.interval_menu.setIcon(QtGui.QIcon.fromTheme("appointment-recurring", QtGui.QIcon.fromTheme("preferences-system-time")))
@@ -1638,7 +1952,7 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
 
         want_rate = bool(include_rate or self.current_report_rate_hz is None)
         args = ("--with-rate",) if want_rate else ()
-        worker = QueryWorker(self.query_script, args=args)
+        worker = QueryWorker(self.query_script, args=args, timeout_sec=(6 if want_rate else 4))
         self.worker = worker
         worker.result_ready.connect(self.handle_query_result)
         worker.finished.connect(lambda w=worker: self._clear_worker(w))
@@ -1649,42 +1963,90 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
         if self.worker is worker:
             self.worker = None
 
-    def set_report_rate(self, hz):
-        """Apply a new mouse polling rate (Hz) asynchronously via HID++."""
-        if getattr(self, "rate_worker", None) is not None:
+    def _update_profile_state(self, result):
+        """Sync cached report rate and onboard profile metadata from a worker payload."""
+        if result.get("report_rate_hz") in (1000, 500, 250, 125):
+            self.current_report_rate_hz = result["report_rate_hz"]
+        supported = result.get("supported_report_rates")
+        if isinstance(supported, list) and supported:
+            self.supported_report_rates = supported
+        if result.get("active_profile") is not None:
+            self.active_profile = result["active_profile"]
+        if result.get("profile_count"):
+            self.profile_count = int(result["profile_count"])
+        if isinstance(result.get("profiles"), list) and result["profiles"]:
+            self.profiles = result["profiles"]
+
+    def _run_hardware_task(self, args, menu_to_lock, handler_fn, timeout_sec=8):
+        """Run a non-blocking hardware configuration command on self.query_script."""
+        if getattr(self, "hw_worker", None) is not None:
             try:
-                if self.rate_worker.isRunning():
+                if self.hw_worker.isRunning():
                     self.sync_menu_states()
                     return
             except RuntimeError:
-                self.rate_worker = None
+                self.hw_worker = None
 
-        if hasattr(self, "report_rate_menu"):
-            self.report_rate_menu.setEnabled(False)
-        worker = QueryWorker(self.query_script, args=("--set-rate", str(hz)), timeout_sec=8)
-        self.rate_worker = worker
-        worker.result_ready.connect(self.handle_report_rate_result)
-        worker.finished.connect(lambda w=worker: self._clear_rate_worker(w))
+        if menu_to_lock is not None:
+            menu_to_lock.setEnabled(False)
+        worker = QueryWorker(self.query_script, args=args, timeout_sec=timeout_sec)
+        self.hw_worker = worker
+        worker.result_ready.connect(handler_fn)
+        worker.finished.connect(lambda w=worker: self._clear_hw_worker(w))
         worker.finished.connect(worker.deleteLater)
         worker.start()
 
-    def _clear_rate_worker(self, worker):
-        if getattr(self, "rate_worker", None) is worker:
-            self.rate_worker = None
+    def _clear_hw_worker(self, worker):
+        if getattr(self, "hw_worker", None) is worker:
+            self.hw_worker = None
+
+    def set_report_rate(self, hz):
+        """Apply a new mouse polling rate (Hz) asynchronously via HID++."""
+        self._run_hardware_task(
+            ("--set-rate", str(hz)),
+            getattr(self, "report_rate_menu", None),
+            self.handle_report_rate_result,
+            timeout_sec=8,
+        )
 
     def handle_report_rate_result(self, result):
         """Update cached hardware polling rate and menu checkmarks after a rate change attempt."""
         if hasattr(self, "report_rate_menu"):
             self.report_rate_menu.setEnabled(True)
         if result.get("success", False):
-            rate_hz = result.get("report_rate_hz")
-            if rate_hz in (1000, 500, 250, 125):
-                self.current_report_rate_hz = rate_hz
-            supported = result.get("supported_report_rates")
-            if isinstance(supported, list) and supported:
-                self.supported_report_rates = supported
+            self._update_profile_state(result)
+            # Also sync active slot's cached rate inside self.profiles
+            if self.active_profile is not None and self.current_report_rate_hz is not None:
+                for p in self.profiles:
+                    if int(p.get("slot", 0)) == int(self.active_profile):
+                        p["report_rate_hz"] = self.current_report_rate_hz
         else:
             print(f"Failed setting polling rate: {result.get('error', 'Unknown error')}", file=sys.stderr)
+        self.sync_menu_states()
+
+    def set_active_profile(self, slot):
+        """Switch active onboard hardware profile asynchronously via HID++."""
+        lock_menu = getattr(self, "profile_menu", None)
+        self._run_hardware_task(("--set-profile", str(slot)), lock_menu, self.handle_profile_result, timeout_sec=8)
+
+    def apply_hardware_profiles(self, spec):
+        """Apply updated onboard profile enabled flags, rates, and active slot asynchronously."""
+        lock_menu = getattr(self, "profile_menu", None)
+        self._run_hardware_task(
+            ("--apply-profiles", json.dumps(spec)),
+            lock_menu,
+            self.handle_profile_result,
+            timeout_sec=12,
+        )
+
+    def handle_profile_result(self, result):
+        """Update cached profiles, active slot, and menu state after profile switch/save."""
+        if hasattr(self, "profile_menu"):
+            self.profile_menu.setEnabled(True)
+        if result.get("success", False):
+            self._update_profile_state(result)
+        else:
+            print(f"Failed updating onboard profile: {result.get('error', 'Unknown error')}", file=sys.stderr)
         self.sync_menu_states()
 
     def handle_query_result(self, result):
@@ -1697,10 +2059,7 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
             self.query_success = True
             self.error_details = ""
             self.device_name = result.get("device_name", "Logitech Device")
-            if result.get("report_rate_hz") in (1000, 500, 250, 125):
-                self.current_report_rate_hz = result["report_rate_hz"]
-            if isinstance(result.get("supported_report_rates"), list) and result["supported_report_rates"]:
-                self.supported_report_rates = result["supported_report_rates"]
+            self._update_profile_state(result)
             self._sync_control_checks()
             
             # Debouncer filter: filter out transient low battery/charging handshakes
@@ -2416,6 +2775,23 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
     def _sync_control_checks(self):
         if hasattr(self, 'action_autostart'):
             self.action_autostart.setIcon(self.get_checkbox_icon(self.autostart_enabled))
+        if hasattr(self, 'profile_menu') and hasattr(self, 'profile_actions'):
+            prof_map = {int(p["slot"]): p for p in (getattr(self, "profiles", []) or [])}
+            any_visible = False
+            for idx, act in enumerate(self.profile_actions, 1):
+                p = prof_map.get(idx)
+                if p and p.get("enabled", False):
+                    pname = p.get("name") or f"Profile {idx}"
+                    rate_hz = p.get("report_rate_hz")
+                    label = f"{pname} ({rate_hz} Hz)" if rate_hz else pname
+                    act.setText(label)
+                    act.setVisible(True)
+                    act.setChecked(idx == getattr(self, "active_profile", None))
+                    any_visible = True
+                else:
+                    act.setVisible(False)
+                    act.setChecked(False)
+            self.profile_menu.menuAction().setVisible(any_visible)
         if hasattr(self, 'interval_menu'):
             target = str(self.poll_interval)
             for act in self.interval_menu.actions():

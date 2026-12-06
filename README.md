@@ -1,6 +1,6 @@
 # Logitech Battery Monitor System Tray
 
-[![Version](https://img.shields.io/badge/version-1.1.8-blue?style=for-the-badge)](https://github.com/PlasmaDrifter/logitech-battery-tray)
+[![Version](https://img.shields.io/badge/version-1.1.9-blue?style=for-the-badge)](https://github.com/PlasmaDrifter/logitech-battery-tray)
 [![Python 3.8+](https://img.shields.io/badge/Python-3.8+-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
 [![PySide6](https://img.shields.io/badge/GUI-PySide6%2FPyQt5-41CD52?style=for-the-badge&logo=qt&logoColor=white)](https://pypi.org/project/PySide6/)
 [![Linux](https://img.shields.io/badge/Platform-Linux%20%2F%20KDE%20Plasma-FCC624?style=for-the-badge&logo=linux&logoColor=black)](https://kde.org/plasma-desktop/)
@@ -12,7 +12,7 @@ A lightweight, feature-rich system tray battery monitor for Logitech wireless mi
 
 ## Previews
 
-### Settings & Preferences
+### Settings & Preferences (General & Alerts, Appearance, Mouse Profiles)
 ![Preferences Window](assets/preferences_preview.png)
 
 ### System Tray Menu & Battery States
@@ -29,7 +29,7 @@ A lightweight, feature-rich system tray battery monitor for Logitech wireless mi
 ## Features
 
 - **Direct HID Probing**: Low-level communication over `/dev/hidraw*` with Logitech receivers for fast, accurate battery reports without daemon overhead.
-- **Hardware Polling Rate Control**: View and switch the mouse report rate (`1000 Hz`, `500 Hz`, `250 Hz`, `125 Hz`) directly from the tray menu over HID++ (`0x8060` / `0x8100`).
+- **Hardware Polling Rate & Onboard Profile Control**: Switch active mouse onboard profiles instantly from the tray, customize how many mouse profiles are available, and configure per-profile polling rates (`1000 Hz`, `500 Hz`, `250 Hz`, `125 Hz`) over HID++ (`0x8060` / `0x8100`).
 - **Dynamic Condition Colored Progress Bar**: Visual battery level indicator in the context menu with condition colors:
   - 🟩 **Charging**
   - ⬜ **Normal Discharging**
@@ -171,10 +171,11 @@ Launch the application using any of the following methods:
 - **Charging State**: Detailed charging indicator (`Charging`, `Charging (Almost Full)`, `Fully Charged`, `Charging (Slow)`) displayed when connected to a charger.
 - **Runtime Tracker**: Elapsed time since reaching the full charge threshold (or elapsed time on charger while charging).
 - **Refresh Now**: Force an immediate battery query.
+- **Onboard Profile**: Switch directly between enabled hardware onboard profiles (displaying each profile's name and polling rate).
 - **Update Interval**: Select background battery check frequency (5s, 10s, 30s, 60s).
-- **Polling Rate**: View and change the mouse hardware report rate (1000 Hz, 500 Hz, 250 Hz, 125 Hz) directly over HID++.
+- **Polling Rate**: View and change the active profile's hardware report rate (1000 Hz, 500 Hz, 250 Hz, 125 Hz) directly over HID++.
 - **Start on Boot**: Enable or disable user session autostart.
-- **Preferences...**: Configure thresholds, notifications, vector styles, colors, and visual scale.
+- **Preferences...**: Tabbed settings dialog (**General & Alerts**, **Appearance**, and **Mouse Profiles**) to configure thresholds, notifications, vector styles, colors, visual scale, and per-profile mouse polling rates / available profiles count.
 
 ---
 

@@ -465,7 +465,7 @@ def test_update_interval_and_polling_rate_menus(tmp_path, monkeypatch):
             self.finished.emit()
 
     monkeypatch.setattr(lb, "QueryWorker", _FakeRateWorker)
-    app.rate_worker = None
+    app.hw_worker = None
     app.set_report_rate(500)
     lb.QtWidgets.QApplication.processEvents()
     assert app.current_report_rate_hz == 500
@@ -515,3 +515,157 @@ def test_update_interval_and_polling_rate_menus(tmp_path, monkeypatch):
     assert new_sec[1:-2] == full_sector[1:-2]
     crc2 = get_battery._crc16_ccitt(new_sec[:-2])
     assert new_sec[-2:] == bytes([crc2 >> 8, crc2 & 0xFF])
+
+
+def test_onboard_profiles_menu_and_preferences_ui(tmp_path, monkeypatch):
+    """Verify dynamic Onboard Profile tray submenu, Preferences profile count/rate rows, and HID++ helpers."""
+    app = _make_isolated_app(tmp_path, monkeypatch)
+    profiles = [
+        {"slot": 1, "name": "Profile 1", "enabled": True, "report_rate_hz": 250},
+        {"slot": 2, "name": "GAMES", "enabled": True, "report_rate_hz": 1000},
+        {"slot": 3, "name": "Profile 3", "enabled": False, "report_rate_hz": 1000},
+        {"slot": 4, "name": "Profile 4", "enabled": False, "report_rate_hz": 1000},
+        {"slot": 5, "name": "Profile 5", "enabled": False, "report_rate_hz": 1000},
+    ]
+    app.handle_profile_result({
+        "success": True,
+        "active_profile": 2,
+        "profile_count": 5,
+        "report_rate_hz": 1000,
+        "supported_report_rates": [1000, 500, 250, 125],
+        "profiles": profiles,
+    })
+    assert app.profile_menu.menuAction().isVisible()
+    visible_profiles = [(a.text(), a.isChecked()) for a in app.profile_actions if a.isVisible()]
+    assert visible_profiles == [("Profile 1 (250 Hz)", False), ("GAMES (1000 Hz)", True)]
+    checked_rate = [a.text() for a in app.report_rate_menu.actions() if a.isChecked()]
+    assert checked_rate == ["1000 Hz"]
+
+    # Dynamic Preferences dialog builds 3 tabs, shows all 5 mouse slots, toggles on count change, and refreshes live
+    dlg = lb.SettingsDialog(app_instance=app)
+    assert dlg.tabs.count() == 3
+    assert [dlg.tabs.tabText(i) for i in range(3)] == ["General && Alerts", "Appearance", "Mouse Profiles"]
+    dlg.track_opacity_slider.setValue(42)
+    assert dlg.lbl_track_opacity.text() == "42 %"
+    assert not dlg.profiles_group.isHidden()
+    assert dlg.profile_count_spin.maximum() == 5
+    assert dlg.profile_count_spin.value() == 2
+    assert len(dlg.profile_rate_combos) == 5
+    assert dlg.active_profile_combo.count() == 2
+    assert dlg.profile_rate_combos[2].currentData() == 1000
+    assert not dlg.profile_rate_combos[3].isEnabled()
+
+    # Tab 3 Refresh button reloads profiles from empty state
+    app.profiles = []
+    app.profile_count = 0
+    dlg2 = lb.SettingsDialog(app_instance=app)
+    assert dlg2.profiles_group.isHidden()
+    assert not dlg2.profiles_empty_widget.isHidden()
+
+    class _FakeProfWorker(lb.QtCore.QObject):
+        result_ready = lb.QtCoreSignal(dict)
+        finished = lb.QtCoreSignal()
+
+        def __init__(self, script_path, args=(), timeout_sec=6):
+            super().__init__()
+            self.args = list(args)
+
+        def isRunning(self):
+            return False
+
+        def start(self):
+            self.result_ready.emit({
+                "success": True,
+                "active_profile": 1,
+                "profile_count": 5,
+                "report_rate_hz": 250,
+                "supported_report_rates": [1000, 500, 250, 125],
+                "profiles": profiles,
+            })
+            self.finished.emit()
+
+    monkeypatch.setattr(lb, "QueryWorker", _FakeProfWorker)
+    dlg2.refresh_mouse_profiles()
+    lb.QtWidgets.QApplication.processEvents()
+    assert not dlg2.profiles_group.isHidden()
+    assert dlg2.profile_count_spin.value() == 2
+
+    dlg.profile_count_spin.setValue(3)
+    assert dlg.profile_rate_combos[3].isEnabled()
+    assert dlg.active_profile_combo.count() == 3
+
+    applied_specs = []
+    monkeypatch.setattr(app, "apply_hardware_profiles", lambda spec: applied_specs.append(spec))
+    idx_500 = dlg.profile_rate_combos[3].findData(500)
+    dlg.profile_rate_combos[3].setCurrentIndex(idx_500)
+    dlg.save_settings()
+    assert len(applied_specs) == 1
+    assert applied_specs[0]["active_profile"] == 2
+    assert applied_specs[0]["profiles"][2] == {"slot": 3, "enabled": True, "report_rate_hz": 500}
+    assert applied_specs[0]["profiles"][3] == {"slot": 4, "enabled": False, "report_rate_hz": 1000}
+
+    # Test get_battery._apply_profiles_fd Sector 0 and sector rate writes
+    sec0 = bytearray(b"\xff" * 253)
+    sec0[0:4] = bytes([0, 1, 1, 0])
+    sec0[4:8] = bytes([0, 2, 1, 0])
+    sec0[8:12] = bytes([0, 3, 0, 0])
+    sec0_sealed = get_battery._seal_sector(bytes(sec0), 0xFF, 255)
+    base_prof = bytearray(253)
+    base_prof[0] = 4  # 250 Hz
+    prof_sealed = get_battery._seal_sector(bytes(base_prof), 0x00, 255)
+
+    writes = {}
+    monkeypatch.setattr(get_battery, "_flush_fd", lambda fd: None)
+    monkeypatch.setattr(get_battery, "_get_onboard_context", lambda fd, idx: (11, 1, 255))
+    monkeypatch.setattr(get_battery, "_get_onboard_descr", lambda fd, idx, pi: (255, 3))
+    monkeypatch.setattr(
+        get_battery,
+        "_read_onboard_sector",
+        lambda fd, idx, pi, sec, length: sec0_sealed[:length] if sec == 0 else prof_sealed[:length],
+    )
+    monkeypatch.setattr(
+        get_battery,
+        "_write_onboard_sector",
+        lambda fd, idx, pi, sec, sealed, pad_byte=0x00: writes.__setitem__(sec, sealed) or True,
+    )
+    monkeypatch.setattr(
+        get_battery,
+        "_query_feature_index_status",
+        lambda fd, idx, fid, sw_id=0x01: (13, False),
+    )
+    switched = []
+    def fake_long2(fd, idx, feat, fn, params=b"", sw_id=0x05, timeout_sec=0.3):
+        if feat == 13 and fn == 0x00:
+            return bytes([0x11, idx, feat, 0, 0x8B]) + b"\x00" * 15, False
+        if feat == 13 and fn == 0x01:
+            return bytes([0x11, idx, feat, 0, 1]) + b"\x00" * 15, False
+        if feat == 11 and fn == 0x03:
+            switched.append(((params[0] << 8) | params[1]))
+            return bytes([0x11, idx, feat, 0]) + b"\x00" * 16, False
+        return None, False
+
+    monkeypatch.setattr(get_battery, "_hidpp20_long_request", fake_long2)
+    monkeypatch.setattr(
+        get_battery,
+        "_list_onboard_profiles_fd",
+        lambda fd, idx: {"active_profile": 2, "profile_count": 3, "profiles": profiles[:3]},
+    )
+
+    out = get_battery._apply_profiles_fd(
+        10,
+        0x01,
+        {
+            "active_profile": 2,
+            "profiles": [
+                {"slot": 1, "enabled": True, "report_rate_hz": 250},
+                {"slot": 2, "enabled": True, "report_rate_hz": 1000},
+                {"slot": 3, "enabled": True, "report_rate_hz": 500},
+            ],
+        },
+    )
+    assert out["success"] is True
+    assert out["active_profile"] == 2
+    assert 0 in writes and writes[0][10] == 1  # Slot 3 enabled in Sector 0
+    assert writes[2][0] == 1  # Slot 2 set to 1ms (1000 Hz)
+    assert writes[3][0] == 2  # Slot 3 set to 2ms (500 Hz)
+    assert switched == [2]
