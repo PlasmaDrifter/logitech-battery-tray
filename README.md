@@ -1,6 +1,6 @@
 # Logitech Battery Monitor System Tray
 
-[![Version](https://img.shields.io/badge/version-1.1.9-blue?style=for-the-badge)](https://github.com/PlasmaDrifter/logitech-battery-tray)
+[![Version](https://img.shields.io/badge/version-1.1.10-blue?style=for-the-badge)](https://github.com/PlasmaDrifter/logitech-battery-tray)
 [![Python 3.8+](https://img.shields.io/badge/Python-3.8+-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
 [![PySide6](https://img.shields.io/badge/GUI-PySide6%2FPyQt5-41CD52?style=for-the-badge&logo=qt&logoColor=white)](https://pypi.org/project/PySide6/)
 [![Linux](https://img.shields.io/badge/Platform-Linux%20%2F%20KDE%20Plasma-FCC624?style=for-the-badge&logo=linux&logoColor=black)](https://kde.org/plasma-desktop/)
@@ -167,7 +167,7 @@ Launch the application using any of the following methods:
 - **Logitech Device**: Connected device model name.
 - **Battery Status & Progress Bar**: Live battery percentage, condition-colored progress bar, and status icon.
 - **Estimated Time Left**: Remaining hours estimate calculated from recent discharge rate (or estimated time to full while charging).
-- **Drain Rate**: Displays overall cycle drain rate alongside the trailing 2-hour drain rate (`X.XX%/hr (Y.YY%/hr)`).
+- **Drain Rate**: Displays current estimated overall battery drain rate (`X.XX%/hr`).
 - **Charging State**: Detailed charging indicator (`Charging`, `Charging (Almost Full)`, `Fully Charged`, `Charging (Slow)`) displayed when connected to a charger.
 - **Runtime Tracker**: Elapsed time since reaching the full charge threshold (or elapsed time on charger while charging).
 - **Refresh Now**: Force an immediate battery query.

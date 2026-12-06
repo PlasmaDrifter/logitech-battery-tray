@@ -28,7 +28,7 @@ except Exception:
     _HAS_GIO_DBUS = False
 
 
-__version__ = "1.1.9"
+__version__ = "1.1.10"
 
 MIN_DRAIN_RATE = 0.10
 MAX_DRAIN_RATE = 4.0
@@ -172,49 +172,6 @@ def estimate_discharge_rate(history, current_percentage, cycle_active_seconds, c
 
     can_learn = (macro_rate is not None) or (r_long is not None)
     return _clamp(eff, MIN_DRAIN_RATE, MAX_DRAIN_RATE), can_learn
-
-
-def estimate_recent_window_rate(history, current_percentage, cycle_active_seconds, window_hours=2.0):
-    """Estimate recent battery drain rate (%/hr) over the trailing window_hours."""
-    cur_h = max(0.0, float(cycle_active_seconds)) / 3600.0
-    if cur_h < 0.25 or not history:
-        return None
-
-    pts = [
-        (float(p.get("active_seconds", 0.0)) / 3600.0, float(p.get("percent", current_percentage)))
-        for p in history
-    ]
-    cur_pct = float(current_percentage)
-    if cur_h > pts[-1][0]:
-        pts.append((cur_h, cur_pct))
-    elif cur_h == pts[-1][0]:
-        pts[-1] = (cur_h, cur_pct)
-
-    if len(pts) < 2:
-        return None
-
-    start_h = max(pts[0][0], cur_h - float(window_hours))
-    span_h = cur_h - start_h
-    if span_h < 0.25:
-        return None
-
-    start_pct = pts[0][1]
-    for i in range(len(pts) - 1):
-        t0, p0 = pts[i]
-        t1, p1 = pts[i + 1]
-        if t0 <= start_h <= t1:
-            if t1 > t0:
-                frac = (start_h - t0) / (t1 - t0)
-                start_pct = p0 + frac * (p1 - p0)
-            else:
-                start_pct = p0
-            break
-    else:
-        if start_h >= pts[-1][0]:
-            start_pct = pts[-1][1]
-
-    rate = max(0.0, (start_pct - cur_pct) / span_h)
-    return min(rate, MAX_DRAIN_RATE)
 
 
 def estimate_charge_seconds_left(charge_samples, current_percentage, status_code=1, now=None):
@@ -1823,7 +1780,7 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
         self.time_left_action.setIcon(QtGui.QIcon.fromTheme("preferences-system-time", QtGui.QIcon.fromTheme("clock")))
         self.menu.addAction(self.time_left_action)
 
-        self.drain_rate_action = QActionClass("--%/hr (--)", self.menu)
+        self.drain_rate_action = QActionClass("--%/hr", self.menu)
         self.drain_rate_action.setIcon(QtGui.QIcon.fromTheme("utilities-system-monitor", QtGui.QIcon.fromTheme("preferences-system-time")))
         self.drain_rate_action.setVisible(False)
         self.menu.addAction(self.drain_rate_action)
@@ -2208,15 +2165,8 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
                 self.time_left_action.setText("Estimating time left...")
                 self.time_left_action.setVisible(True)
 
-        recent_rate = estimate_recent_window_rate(
-            self.battery_history,
-            percentage,
-            self.cycle_active_seconds,
-            window_hours=2.0,
-        )
-        recent_str = f"{recent_rate:.2f}%/hr" if recent_rate is not None else "--"
         if hasattr(self, 'drain_rate_action'):
-            self.drain_rate_action.setText(f"{rate_val:.2f}%/hr ({recent_str})")
+            self.drain_rate_action.setText(f"{rate_val:.2f}%/hr")
             self.drain_rate_action.setVisible(True)
 
         if self.last_charged_time > 0.0:
@@ -2230,7 +2180,7 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
             self.time_on_battery_action.setIcon(QtGui.QIcon.fromTheme("document-open-recent", QtGui.QIcon.fromTheme("preferences-system-time")))
 
         self.tray_icon.setToolTip(
-            f"{self.device_name}\nCharge: {percentage}%{estimate}\n{on_batt_text}\nDrain Rate: ~{rate_val:.2f}%/hr ({recent_str})"
+            f"{self.device_name}\nCharge: {percentage}%{estimate}\n{on_batt_text}\nDrain Rate: ~{rate_val:.2f}%/hr"
         )
         if hasattr(self.tray_icon, "sync_menu"):
             self.tray_icon.sync_menu()

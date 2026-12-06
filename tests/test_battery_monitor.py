@@ -346,29 +346,13 @@ def test_format_duration_variants():
     assert fmt(None, 284400, round_for_estimate=True) == "3d 7h"
 
 
-def test_estimate_recent_window_rate_and_menu_row(tmp_path, monkeypatch):
-    """Verify 2-hour recent drain rate math and tray popup dual drain-rate row."""
-    assert lb.estimate_recent_window_rate([], 100, 3600.0) is None
-    assert lb.estimate_recent_window_rate([{"active_seconds": 0.0, "percent": 100}], 99, 600.0) is None
-
-    # Linear interpolation across 2h window: (0h,100%), (1h,99%), (4h,97%) -> at t=2h, pct=98.333% -> 0.667%/hr
+def test_drain_rate_menu_row(tmp_path, monkeypatch):
+    """Verify single overall drain-rate menu row and tooltip when discharging vs charging."""
     hist = [
         {"active_seconds": 0.0, "percent": 100},
         {"active_seconds": 3600.0, "percent": 99},
         {"active_seconds": 14400.0, "percent": 97},
     ]
-    rate_2h = lb.estimate_recent_window_rate(hist, 97, 14400.0, window_hours=2.0)
-    assert rate_2h is not None
-    assert abs(rate_2h - (2.0 / 3.0)) < 1e-6
-
-    # Flat interval over the last 2h yields 0.0%/hr
-    flat_hist = [
-        {"active_seconds": 0.0, "percent": 100},
-        {"active_seconds": 3600.0, "percent": 99},
-    ]
-    assert lb.estimate_recent_window_rate(flat_hist, 99, 14400.0, window_hours=2.0) == 0.0
-
-    # UI menu row updates when discharging and hides when charging
     app = _make_isolated_app(tmp_path, monkeypatch)
     app.query_success = True
     app.has_valid_data = True
@@ -379,8 +363,10 @@ def test_estimate_recent_window_rate_and_menu_row(tmp_path, monkeypatch):
     app.is_charging = False
     app.refresh_status_display()
     assert app.drain_rate_action.isVisible()
-    assert "%/hr (" in app.drain_rate_action.text()
-    assert "0.67%/hr)" in app.drain_rate_action.text()
+    assert app.drain_rate_action.text().endswith("%/hr")
+    assert "(" not in app.drain_rate_action.text()
+    assert "Drain Rate: ~" in app.tray_icon.toolTip()
+    assert "(" not in app.tray_icon.toolTip().split("Drain Rate:")[-1]
 
     app.is_charging = True
     app.status_code = 1
@@ -545,6 +531,8 @@ def test_onboard_profiles_menu_and_preferences_ui(tmp_path, monkeypatch):
     dlg = lb.SettingsDialog(app_instance=app)
     assert dlg.tabs.count() == 3
     assert [dlg.tabs.tabText(i) for i in range(3)] == ["General && Alerts", "Appearance", "Mouse Profiles"]
+    gen_boxes = [box.title() for box in dlg.tabs.widget(0).findChildren(lb.QtWidgets.QGroupBox)]
+    assert gen_boxes == ["Battery Thresholds && Notifications", "Monitoring && Startup"]
     dlg.track_opacity_slider.setValue(42)
     assert dlg.lbl_track_opacity.text() == "42 %"
     assert not dlg.profiles_group.isHidden()
