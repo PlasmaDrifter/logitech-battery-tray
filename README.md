@@ -6,7 +6,7 @@
 [![Linux](https://img.shields.io/badge/Platform-Linux%20%2F%20KDE%20Plasma-FCC624?style=for-the-badge&logo=linux&logoColor=black)](https://kde.org/plasma-desktop/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=for-the-badge)](LICENSE)
 
-A lightweight, feature-rich system tray battery monitor for Logitech wireless mice (such as the G502 X, PRO X Superlight, G305, etc.) on Linux desktops. Built natively with Python and PySide6/PyQt5, it provides real-time charge monitoring, battery depletion rate estimation, custom vector layouts, and colored icon themes with zero background CPU overhead.
+A lightweight, feature-rich system tray battery monitor for Logitech wireless mice (such as the G502 X, PRO X Superlight, G305, etc.) on Linux desktops. Built natively with Python and PySide6/PyQt5, it provides real-time charge monitoring, battery depletion rate estimation, per-profile hardware polling rate control (letting you lower polling rate to reduce battery drain while automatically switching with your active onboard profile), custom vector layouts, and colored icon themes with zero background CPU overhead.
 
 ---
 
@@ -29,7 +29,7 @@ A lightweight, feature-rich system tray battery monitor for Logitech wireless mi
 ## Features
 
 - **Direct HID Probing**: Low-level communication over `/dev/hidraw*` with Logitech receivers for fast, accurate battery reports without daemon overhead.
-- **Hardware Polling Rate & Onboard Profile Control**: Switch active mouse onboard profiles instantly from the tray, customize how many mouse profiles are available, and configure per-profile polling rates (`1000 Hz`, `500 Hz`, `250 Hz`, `125 Hz`) over HID++ (`0x8060` / `0x8100`).
+- **Hardware Polling Rate & Onboard Profile Control**: Lower your mouse polling rate (`1000 Hz`, `500 Hz`, `250 Hz`, `125 Hz`) over HID++ (`0x8060` / `0x8100`) to help reduce active battery drain, configure per-profile polling rates and available profile slots, and switch between onboard profiles from the tray so the polling rate automatically changes with the active profile.
 - **Dynamic Condition Colored Progress Bar**: Visual battery level indicator in the context menu with condition colors:
   - 🟩 **Charging**
   - ⬜ **Normal Discharging**
