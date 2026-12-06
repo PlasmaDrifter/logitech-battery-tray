@@ -163,7 +163,7 @@ def _make_isolated_app(tmp_path, monkeypatch):
         lb.QtCore.QSettings.Scope.UserScope,
         str(cfg_dir),
     )
-    monkeypatch.setattr(lb.LogitechBatteryTrayApp, "start_query", lambda self: None)
+    monkeypatch.setattr(lb.LogitechBatteryTrayApp, "start_query", lambda self, *args, **kwargs: None)
     monkeypatch.setattr(lb.LogitechBatteryTrayApp, "toggle_autostart", lambda self, checked: None)
     existing = lb.QtWidgets.QApplication.instance()
     if existing is not None:
@@ -408,9 +408,11 @@ def test_start_query_repeated_after_worker_deleted(tmp_path, monkeypatch):
         result_ready = lb.QtCoreSignal(dict)
         finished = lb.QtCoreSignal()
 
-        def __init__(self, script_path):
+        def __init__(self, script_path, args=(), timeout_sec=4):
             super().__init__()
             self.script_path = script_path
+            self.args = list(args)
+            self.timeout_sec = timeout_sec
 
         def isRunning(self):
             return False
@@ -428,3 +430,88 @@ def test_start_query_repeated_after_worker_deleted(tmp_path, monkeypatch):
     app.start_query()
     lb.QtWidgets.QApplication.processEvents()
     assert app.battery_percentage == 85
+
+
+def test_update_interval_and_polling_rate_menus(tmp_path, monkeypatch):
+    """Verify Update Interval rename, Polling Rate submenu actions, and HID++ report rate helpers."""
+    app = _make_isolated_app(tmp_path, monkeypatch)
+    assert app.interval_menu.title() == "Update Interval"
+    assert app.report_rate_menu.title() == "Polling Rate"
+    rate_labels = [act.text() for act in app.report_rate_menu.actions()]
+    assert rate_labels == ["1000 Hz", "500 Hz", "250 Hz", "125 Hz"]
+
+    # Decode HID++ 0x8060 supported bitmask (0x8B => 1ms, 2ms, 4ms, 8ms)
+    assert get_battery._decode_supported_rates(0x8B) == [1000, 500, 250, 125]
+    assert get_battery._decode_supported_rates(0x03) == [1000, 500]
+
+    # Syncing report rate via handle_report_rate_result updates checked and enabled actions
+    class _FakeRateWorker(lb.QtCore.QObject):
+        result_ready = lb.QtCoreSignal(dict)
+        finished = lb.QtCoreSignal()
+
+        def __init__(self, script_path, args=(), timeout_sec=8):
+            super().__init__()
+            self.args = list(args)
+
+        def isRunning(self):
+            return False
+
+        def start(self):
+            self.result_ready.emit({
+                "success": True,
+                "report_rate_hz": 500,
+                "supported_report_rates": [1000, 500, 250],
+            })
+            self.finished.emit()
+
+    monkeypatch.setattr(lb, "QueryWorker", _FakeRateWorker)
+    app.rate_worker = None
+    app.set_report_rate(500)
+    lb.QtWidgets.QApplication.processEvents()
+    assert app.current_report_rate_hz == 500
+    checked = [a.text() for a in app.report_rate_menu.actions() if a.isChecked()]
+    enabled = [a.text() for a in app.report_rate_menu.actions() if a.isEnabled()]
+    assert checked == ["500 Hz"]
+    assert enabled == ["1000 Hz", "500 Hz", "250 Hz"]
+
+    # Test onboard flash CRC-preserving mutation in get_battery._set_report_rate_fd
+    sector = bytearray(range(253))
+    sector[0] = 4  # 250 Hz
+    crc = get_battery._crc16_ccitt(bytes(sector))
+    full_sector = bytes(sector) + bytes([crc >> 8, crc & 0xFF])
+    written_sectors = []
+
+    monkeypatch.setattr(get_battery, "_flush_fd", lambda fd: None)
+    monkeypatch.setattr(
+        get_battery,
+        "_query_feature_index_status",
+        lambda fd, idx, fid, sw_id=0x01: (13, False) if fid == get_battery._FEATURE_REPORT_RATE else (11, False),
+    )
+    def fake_long(fd, idx, feat, fn, params=b"", sw_id=0x05, timeout_sec=0.3):
+        if feat == 13 and fn == 0x00:
+            return bytes([0x11, idx, feat, 0, 0x8B]) + b"\x00" * 15, False
+        if feat == 13 and fn == 0x01:
+            return bytes([0x11, idx, feat, 0, 2]) + b"\x00" * 15, False
+        return None, False
+
+    monkeypatch.setattr(get_battery, "_hidpp20_long_request", fake_long)
+    monkeypatch.setattr(get_battery, "_get_onboard_context", lambda fd, idx: (11, 1, 255))
+    monkeypatch.setattr(get_battery, "_read_onboard_sector", lambda fd, idx, pi, sec, length: full_sector)
+    monkeypatch.setattr(
+        get_battery,
+        "_write_onboard_sector",
+        lambda fd, idx, pi, sec, sealed, pad_byte=0x00: written_sectors.append(sealed) or True,
+    )
+    reloaded = []
+    monkeypatch.setattr(get_battery, "_reload_onboard_profile", lambda fd, idx, pi, slot: reloaded.append(slot) or True)
+
+    res = get_battery._set_report_rate_fd(10, 0x01, 500)
+    assert res["success"] is True
+    assert res["report_rate_hz"] == 500
+    assert reloaded == [1]
+    assert len(written_sectors) == 1
+    new_sec = written_sectors[0]
+    assert new_sec[0] == 2  # 500 Hz (2ms)
+    assert new_sec[1:-2] == full_sector[1:-2]
+    crc2 = get_battery._crc16_ccitt(new_sec[:-2])
+    assert new_sec[-2:] == bytes([crc2 >> 8, crc2 & 0xFF])

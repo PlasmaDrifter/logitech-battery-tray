@@ -28,7 +28,7 @@ except Exception:
     _HAS_GIO_DBUS = False
 
 
-__version__ = "1.1.7"
+__version__ = "1.1.8"
 
 MIN_DRAIN_RATE = 0.10
 MAX_DRAIN_RATE = 4.0
@@ -859,17 +859,19 @@ class NativeStatusNotifierTray(QtCore.QObject):
 class QueryWorker(QtCore.QThread):
     result_ready = QtCoreSignal(dict)
     
-    def __init__(self, script_path):
+    def __init__(self, script_path, args=(), timeout_sec=4):
         super().__init__()
         self.script_path = script_path
+        self.args = list(args)
+        self.timeout_sec = timeout_sec
         
     def run(self):
         try:
             res = subprocess.run(
-                ["python3", self.script_path],
+                ["python3", self.script_path, *self.args],
                 capture_output=True,
                 text=True,
-                timeout=4
+                timeout=self.timeout_sec
             )
             if res.returncode == 0:
                 data = json.loads(res.stdout)
@@ -1082,7 +1084,7 @@ class SettingsDialog(QtWidgets.QDialog):
         form.addRow("Icon Source Set:", self.source_combo)
         form.addRow("Programmatic Draw Style:", self.prog_style_combo)
         form.addRow("Colored Icon Theme:", self.theme_combo)
-        form.addRow("Refresh Frequency:", self.interval_combo)
+        form.addRow("Update Interval:", self.interval_combo)
         form.addRow("", self.text_check)
         form.addRow("", self.autostart_check)
         
@@ -1364,6 +1366,9 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
         
         # Thread worker setup
         self.worker = None
+        self.rate_worker = None
+        self.current_report_rate_hz = None
+        self.supported_report_rates = [1000, 500, 250, 125]
         
         # History and smart estimator setup
         try:
@@ -1538,7 +1543,7 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
         # 2. Refresh Action
         self.refresh_action = QActionClass("Refresh Now", self.menu)
         self.refresh_action.setIcon(QtGui.QIcon.fromTheme("view-refresh"))
-        self.refresh_action.triggered.connect(self.start_query)
+        self.refresh_action.triggered.connect(lambda: self.start_query(include_rate=True))
         self.menu.addAction(self.refresh_action)
         
         self.menu.addSeparator()
@@ -1546,7 +1551,7 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
         # 3. Controls Section
         self.menu.addSection("CONTROLS")
         
-        self.interval_menu = self.menu.addMenu("Polling Interval")
+        self.interval_menu = self.menu.addMenu("Update Interval")
         self.interval_menu.setIcon(QtGui.QIcon.fromTheme("appointment-recurring", QtGui.QIcon.fromTheme("preferences-system-time")))
         self.interval_group = QtGui.QActionGroup(self.interval_menu)
         
@@ -1558,6 +1563,17 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
             act.triggered.connect(lambda checked, s=sec: self.set_interval(s))
             self.interval_group.addAction(act)
             self.interval_menu.addAction(act)
+
+        self.report_rate_menu = self.menu.addMenu("Polling Rate")
+        self.report_rate_menu.setIcon(QtGui.QIcon.fromTheme("speedometer", QtGui.QIcon.fromTheme("input-mouse")))
+        self.report_rate_group = QtGui.QActionGroup(self.report_rate_menu)
+        for hz in (1000, 500, 250, 125):
+            act = QActionClass(f"{hz} Hz", self.report_rate_menu)
+            act.setCheckable(True)
+            act.setChecked(False)
+            act.triggered.connect(lambda checked, rate=hz: self.set_report_rate(rate))
+            self.report_rate_group.addAction(act)
+            self.report_rate_menu.addAction(act)
             
         # 4. Autostart checkbox
         self.action_autostart = QActionClass("Start on Boot", self.menu)
@@ -1585,7 +1601,7 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
         
         # Open menu on left-click fallback (QSystemTrayIcon) and refresh on middle-click / menu open
         self.tray_icon.activated.connect(self.on_tray_activated)
-        self.menu.aboutToShow.connect(self.start_query)
+        self.menu.aboutToShow.connect(lambda: self.start_query(include_rate=True))
 
     def on_tray_activated(self, reason):
         if reason == QtWidgets.QSystemTrayIcon.ActivationReason.Trigger:
@@ -1593,10 +1609,10 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
                 if self.menu.isVisible():
                     self.menu.close()
                     return
-                self.start_query()
+                self.start_query(include_rate=True)
                 self.menu.popup(QtGui.QCursor.pos())
         elif reason == QtWidgets.QSystemTrayIcon.ActivationReason.MiddleClick:
-            self.start_query()
+            self.start_query(include_rate=True)
 
     def show_preferences(self):
         if getattr(self, "dialog", None) is not None and self.dialog.isVisible():
@@ -1608,7 +1624,7 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
         self.dialog.raise_()
         self.dialog.activateWindow()
 
-    def start_query(self):
+    def start_query(self, include_rate=False):
         # Prevent starting a worker if one is currently active
         if self.worker is not None:
             try:
@@ -1620,7 +1636,9 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
         # Disable Refresh button during query to indicate activity
         self.refresh_action.setEnabled(False)
 
-        worker = QueryWorker(self.query_script)
+        want_rate = bool(include_rate or self.current_report_rate_hz is None)
+        args = ("--with-rate",) if want_rate else ()
+        worker = QueryWorker(self.query_script, args=args)
         self.worker = worker
         worker.result_ready.connect(self.handle_query_result)
         worker.finished.connect(lambda w=worker: self._clear_worker(w))
@@ -1630,6 +1648,44 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
     def _clear_worker(self, worker):
         if self.worker is worker:
             self.worker = None
+
+    def set_report_rate(self, hz):
+        """Apply a new mouse polling rate (Hz) asynchronously via HID++."""
+        if getattr(self, "rate_worker", None) is not None:
+            try:
+                if self.rate_worker.isRunning():
+                    self.sync_menu_states()
+                    return
+            except RuntimeError:
+                self.rate_worker = None
+
+        if hasattr(self, "report_rate_menu"):
+            self.report_rate_menu.setEnabled(False)
+        worker = QueryWorker(self.query_script, args=("--set-rate", str(hz)), timeout_sec=8)
+        self.rate_worker = worker
+        worker.result_ready.connect(self.handle_report_rate_result)
+        worker.finished.connect(lambda w=worker: self._clear_rate_worker(w))
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    def _clear_rate_worker(self, worker):
+        if getattr(self, "rate_worker", None) is worker:
+            self.rate_worker = None
+
+    def handle_report_rate_result(self, result):
+        """Update cached hardware polling rate and menu checkmarks after a rate change attempt."""
+        if hasattr(self, "report_rate_menu"):
+            self.report_rate_menu.setEnabled(True)
+        if result.get("success", False):
+            rate_hz = result.get("report_rate_hz")
+            if rate_hz in (1000, 500, 250, 125):
+                self.current_report_rate_hz = rate_hz
+            supported = result.get("supported_report_rates")
+            if isinstance(supported, list) and supported:
+                self.supported_report_rates = supported
+        else:
+            print(f"Failed setting polling rate: {result.get('error', 'Unknown error')}", file=sys.stderr)
+        self.sync_menu_states()
 
     def handle_query_result(self, result):
         self.refresh_action.setEnabled(True)
@@ -1641,6 +1697,11 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
             self.query_success = True
             self.error_details = ""
             self.device_name = result.get("device_name", "Logitech Device")
+            if result.get("report_rate_hz") in (1000, 500, 250, 125):
+                self.current_report_rate_hz = result["report_rate_hz"]
+            if isinstance(result.get("supported_report_rates"), list) and result["supported_report_rates"]:
+                self.supported_report_rates = result["supported_report_rates"]
+            self._sync_control_checks()
             
             # Debouncer filter: filter out transient low battery/charging handshakes
             sudden_jump = self.has_valid_data and (abs(new_percentage - self.last_percentage) > 20)
@@ -2352,16 +2413,25 @@ class LogitechBatteryTrayApp(QtWidgets.QApplication):
         painter.end()
         return QtGui.QIcon(pixmap)
 
-    def sync_menu_states(self):
-        # Update autostart icon in tray menu
+    def _sync_control_checks(self):
         if hasattr(self, 'action_autostart'):
             self.action_autostart.setIcon(self.get_checkbox_icon(self.autostart_enabled))
-        # Update refresh interval checkmarks in tray menu
         if hasattr(self, 'interval_menu'):
             target = str(self.poll_interval)
             for act in self.interval_menu.actions():
                 parts = act.text().split()
                 act.setChecked(bool(parts and parts[0] == target))
+        if hasattr(self, 'report_rate_menu'):
+            target_rate = getattr(self, "current_report_rate_hz", None)
+            supported_rates = set(getattr(self, "supported_report_rates", [1000, 500, 250, 125]))
+            for act in self.report_rate_menu.actions():
+                parts = act.text().split()
+                hz_val = int(parts[0]) if parts and parts[0].isdigit() else None
+                act.setEnabled(hz_val in supported_rates if hz_val is not None else False)
+                act.setChecked(hz_val is not None and hz_val == target_rate)
+
+    def sync_menu_states(self):
+        self._sync_control_checks()
         if hasattr(self, 'status_action'):
             self.status_action.setIcon(self.get_battery_status_icon(self.battery_percentage, self.is_charging))
         if hasattr(self, 'tray_icon') and hasattr(self.tray_icon, "sync_menu"):
