@@ -29,6 +29,7 @@ A lightweight, feature-rich system tray battery monitor for Logitech wireless mi
 ## Features
 
 - **Direct HID Probing**: Low-level communication over `/dev/hidraw*` with Logitech receivers for fast, accurate battery reports without daemon overhead.
+- **Hardware Polling Rate Control**: View and switch the mouse report rate (`1000 Hz`, `500 Hz`, `250 Hz`, `125 Hz`) directly from the tray menu over HID++ (`0x8060` / `0x8100`).
 - **Dynamic Condition Colored Progress Bar**: Visual battery level indicator in the context menu with condition colors:
   - 🟩 **Charging**
   - ⬜ **Normal Discharging**
@@ -60,6 +61,7 @@ A lightweight, feature-rich system tray battery monitor for Logitech wireless mi
 - **Python**: 3.8 or higher
 - **GUI Framework**: `PySide6` (or `PyQt6` / `PyQt5`)
 - **Process Utility**: `setproctitle` (optional)
+- **Native Wayland SNI Tray**: `PyGObject` (`python3-gobject` / `python3-gi`, optional; enables native left-click `ItemIsMenu` tray support on KDE Plasma Wayland, falling back to `QSystemTrayIcon` if absent)
 - **System Permissions**: Read/Write access to `/dev/hidraw*` device nodes (configured via udev rule).
 
 ---

@@ -97,12 +97,19 @@ check_and_install_dependencies() {
             echo ""
             echo "Notice: A Qt binding (PySide6, PyQt6, or PyQt5) is required to run the tray application."
             echo "You can install dependencies via your distribution package manager or pip:"
-            echo "  Fedora / Nobara: sudo dnf install python3-pyside6 python3-setproctitle"
-            echo "  Ubuntu / Debian: sudo apt install python3-pyside6 python3-setproctitle"
-            echo "  Arch Linux:      sudo pacman -S python-pyside6 python-setproctitle"
+            echo "  Fedora / Nobara: sudo dnf install python3-pyside6 python3-setproctitle python3-gobject"
+            echo "  Ubuntu / Debian: sudo apt install python3-pyside6 python3-setproctitle python3-gi"
+            echo "  Arch Linux:      sudo pacman -S python-pyside6 python-setproctitle python-gobject"
             echo "  Pip:             pip install -r requirements.txt"
             echo ""
         fi
+    fi
+
+    if ! python3 -c "import gi; gi.require_version('Gio', '2.0'); gi.require_version('GLib', '2.0')" >/dev/null 2>&1; then
+        echo "Notice: Optional PyGObject (gi) not found; native Wayland left-click SNI tray will fall back to Qt tray."
+        echo "  Fedora / Nobara: sudo dnf install python3-gobject"
+        echo "  Ubuntu / Debian: sudo apt install python3-gi"
+        echo "  Arch Linux:      sudo pacman -S python-gobject"
     fi
 }
 
