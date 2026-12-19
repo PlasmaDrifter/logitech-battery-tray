@@ -82,7 +82,7 @@ check_and_install_dependencies() {
 
     if [ "$missing_qt" = true ] || [ "$missing_setproctitle" = true ]; then
         echo "Missing optional or required Python packages detected."
-        if [ -f "${REPO_DIR}/requirements.txt" ] && command -v pip3 >/dev/null 2>&1 || command -v pip >/dev/null 2>&1; then
+        if [ -f "${REPO_DIR}/requirements.txt" ] && python3 -m pip --version >/dev/null 2>&1; then
             echo "Attempting to install Python dependencies via pip..."
             local pip_args=()
             if python3 -m pip install --help 2>&1 | grep -q -- '--break-system-packages'; then
@@ -177,14 +177,14 @@ has_udev_rule() {
 if ! has_udev_rule; then
     if [ "$SETUP_UDEV" = true ]; then
         echo "Installing udev rule for Logitech HID++ permissions..."
-        echo 'KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="046d", MODE="0666"' | sudo tee "${UDEV_RULE_FILE}" >/dev/null
+        echo 'KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="046d", TAG+="uaccess"' | sudo tee "${UDEV_RULE_FILE}" >/dev/null
         sudo udevadm control --reload-rules
         sudo udevadm trigger
         echo "Udev rule installed and reloaded."
     elif [ -t 0 ]; then
         read -r -p "Install udev rule for Logitech receiver permissions? (requires sudo) [y/N]: " udev_ans || true
         if [[ "${udev_ans,,}" =~ ^(y|yes)$ ]]; then
-            echo 'KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="046d", MODE="0666"' | sudo tee "${UDEV_RULE_FILE}" >/dev/null
+            echo 'KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="046d", TAG+="uaccess"' | sudo tee "${UDEV_RULE_FILE}" >/dev/null
             sudo udevadm control --reload-rules
             sudo udevadm trigger
             echo "Udev rule installed and reloaded."
@@ -193,7 +193,7 @@ if ! has_udev_rule; then
         fi
     else
         echo "Notice: To allow reading Logitech receiver devices without root, install the udev rule:"
-        echo '  echo '"'"'KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="046d", MODE="0666"'"'"' | sudo tee /etc/udev/rules.d/99-logitech-wheel.rules'
+        echo '  echo '"'"'KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="046d", TAG+="uaccess"'"'"' | sudo tee /etc/udev/rules.d/99-logitech-wheel.rules'
         echo '  sudo udevadm control --reload-rules && sudo udevadm trigger'
     fi
 else

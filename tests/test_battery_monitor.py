@@ -481,7 +481,7 @@ def test_update_interval_and_polling_rate_menus(tmp_path, monkeypatch):
         return None, False
 
     monkeypatch.setattr(get_battery, "_hidpp20_long_request", fake_long)
-    monkeypatch.setattr(get_battery, "_get_onboard_context", lambda fd, idx: (11, 1, 255))
+    monkeypatch.setattr(get_battery, "_get_onboard_context", lambda fd, idx: (11, 1, 255, 5))
     monkeypatch.setattr(get_battery, "_read_onboard_sector", lambda fd, idx, pi, sec, length: full_sector)
     monkeypatch.setattr(
         get_battery,
@@ -489,7 +489,7 @@ def test_update_interval_and_polling_rate_menus(tmp_path, monkeypatch):
         lambda fd, idx, pi, sec, sealed, pad_byte=0x00: written_sectors.append(sealed) or True,
     )
     reloaded = []
-    monkeypatch.setattr(get_battery, "_reload_onboard_profile", lambda fd, idx, pi, slot: reloaded.append(slot) or True)
+    monkeypatch.setattr(get_battery, "_reload_onboard_profile", lambda fd, idx, pi, slot, profile_count=5: reloaded.append(slot) or True)
 
     res = get_battery._set_report_rate_fd(10, 0x01, 500)
     assert res["success"] is True
@@ -604,7 +604,7 @@ def test_onboard_profiles_menu_and_preferences_ui(tmp_path, monkeypatch):
 
     writes = {}
     monkeypatch.setattr(get_battery, "_flush_fd", lambda fd: None)
-    monkeypatch.setattr(get_battery, "_get_onboard_context", lambda fd, idx: (11, 1, 255))
+    monkeypatch.setattr(get_battery, "_get_onboard_context", lambda fd, idx: (11, 1, 255, 3))
     monkeypatch.setattr(get_battery, "_get_onboard_descr", lambda fd, idx, pi: (255, 3))
     monkeypatch.setattr(
         get_battery,
@@ -628,7 +628,7 @@ def test_onboard_profiles_menu_and_preferences_ui(tmp_path, monkeypatch):
         if feat == 13 and fn == 0x01:
             return bytes([0x11, idx, feat, 0, 1]) + b"\x00" * 15, False
         if feat == 11 and fn == 0x03:
-            switched.append(((params[0] << 8) | params[1]))
+            switched.append((params[0] << 8) | params[1])
             return bytes([0x11, idx, feat, 0]) + b"\x00" * 16, False
         return None, False
 
@@ -636,7 +636,7 @@ def test_onboard_profiles_menu_and_preferences_ui(tmp_path, monkeypatch):
     monkeypatch.setattr(
         get_battery,
         "_list_onboard_profiles_fd",
-        lambda fd, idx: {"active_profile": 2, "profile_count": 3, "profiles": profiles[:3]},
+        lambda fd, idx, ctx=None: {"active_profile": 2, "profile_count": 3, "profiles": profiles[:3]},
     )
 
     out = get_battery._apply_profiles_fd(
@@ -657,3 +657,318 @@ def test_onboard_profiles_menu_and_preferences_ui(tmp_path, monkeypatch):
     assert writes[2][0] == 1  # Slot 2 set to 1ms (1000 Hz)
     assert writes[3][0] == 2  # Slot 3 set to 2ms (500 Hz)
     assert switched == [2]
+
+
+def test_sec0_update_rejects_truncated_and_corrupt_crc(monkeypatch):
+    """Verify _update_sec0_enabled refuses truncated or CRC-invalid Sector 0 reads."""
+    writes = []
+    monkeypatch.setattr(get_battery, "_write_onboard_sector", lambda *a, **kw: writes.append(a) or True)
+
+    # Truncated read (>= 32 bytes but < sec_size=255)
+    monkeypatch.setattr(get_battery, "_read_onboard_sector", lambda *a, **kw: b"\x00\x01\x01\x00" * 10)
+    assert get_battery._update_sec0_enabled(10, 0x01, 11, 255, 3, {3: True}) is False
+    assert writes == []
+
+    # Full-length read with bad CRC
+    bad = bytearray(b"\xff" * 253)
+    bad[0:4] = bytes([0, 1, 1, 0])
+    sealed = bytearray(get_battery._seal_sector(bytes(bad), 0xFF, 255))
+    sealed[-1] ^= 0xFF
+    monkeypatch.setattr(get_battery, "_read_onboard_sector", lambda *a, **kw: bytes(sealed))
+    assert get_battery._update_sec0_enabled(10, 0x01, 11, 255, 3, {3: True}) is False
+    assert writes == []
+
+
+def test_apply_profiles_validates_before_sec0_and_checks_switch(monkeypatch):
+    """Verify _apply_profiles_fd rejects bad specs before mutating flash and fails on switch error."""
+    monkeypatch.setattr(get_battery, "_flush_fd", lambda fd: None)
+    monkeypatch.setattr(get_battery, "_get_onboard_context", lambda fd, idx: (11, 1, 255, 3))
+    monkeypatch.setattr(
+        get_battery,
+        "_query_feature_index_status",
+        lambda fd, idx, fid, sw_id=0x01: (13, False),
+    )
+
+    sec0_calls = []
+    monkeypatch.setattr(get_battery, "_read_onboard_sector", lambda *a, **kw: b"\xff" * 32)
+    monkeypatch.setattr(get_battery, "_update_sec0_enabled", lambda *a, **kw: sec0_calls.append(a) or True)
+
+    def fake_long(fd, idx, feat, fn, params=b"", sw_id=0x05, timeout_sec=0.3):
+        if feat == 13 and fn == 0x00:
+            return bytes([0x11, idx, feat, 0, 0x8B]) + b"\x00" * 15, False
+        if feat == 11 and fn == 0x03:
+            return None, False  # Simulate failed profile switch
+        return None, False
+
+    monkeypatch.setattr(get_battery, "_hidpp20_long_request", fake_long)
+
+    # Non-dict and invalid slot/rate values fail cleanly before Sector 0 write
+    assert get_battery._apply_profiles_fd(10, 0x01, ["bad"])["success"] is False
+    assert get_battery._apply_profiles_fd(10, 0x01, {"profiles": [{"slot": "abc"}]})["success"] is False
+    res_bad_rate = get_battery._apply_profiles_fd(
+        10, 0x01, {"profiles": [{"slot": 2, "enabled": True, "report_rate_hz": 999}]}
+    )
+    assert res_bad_rate["success"] is False
+    assert sec0_calls == []
+
+    # Failed profile switch returns success=False
+    res_sw_fail = get_battery._apply_profiles_fd(10, 0x01, {"active_profile": 2, "profiles": []})
+    assert res_sw_fail["success"] is False
+    assert "switching" in res_sw_fail["error"].lower()
+
+
+def test_hidpp10_8f_matching_and_write_abort_resync(monkeypatch):
+    """Verify HID++ 1.0 0x8F error filtering and non-committing resync on partial write failure."""
+    # First frame is unrelated 0x8F for a different register; second frame is BUSY (non-offline)
+    packets = [
+        bytes([0x10, 0x01, 0x8F, 0x81, 0x05, 0x08, 0x00]),
+        bytes([0x10, 0x01, 0x8F, 0x00, 0x01, 0x07, 0x00]),
+    ]
+    monkeypatch.setattr(get_battery.os, "write", lambda fd, cmd: len(cmd))
+    monkeypatch.setattr(get_battery.select, "select", lambda r, w, x, t: (r, [], []))
+    monkeypatch.setattr(get_battery.os, "read", lambda fd, n: packets.pop(0))
+    data, is_offline = get_battery._send_and_wait_hidpp(99, b"\x10\x01\x00\x01\x10\x04\x00", 0x01, 0x00, 0x01)
+    assert data is None
+    assert is_offline is False
+
+    # Matched 0x08 UNKNOWN_DEVICE returns is_offline=True
+    packets[:] = [bytes([0x10, 0x01, 0x8F, 0x00, 0x01, 0x08, 0x00])]
+    data, is_offline = get_battery._send_and_wait_hidpp(99, b"\x10\x01\x00\x01\x10\x04\x00", 0x01, 0x00, 0x01)
+    assert data is None
+    assert is_offline is True
+
+    # Failed chunk write must issue benign 0x05 read and must NOT send 0x08 commit
+    calls = []
+
+    def fake_long(fd, idx, feat, fn, params=b"", sw_id=None, timeout_sec=0.3):
+        calls.append(fn)
+        if fn == 0x06:
+            return b"\x11" + b"\x00" * 19, False
+        if fn == 0x07:
+            return None, False
+        return b"\x11" + b"\x00" * 19, False
+
+    monkeypatch.setattr(get_battery, "_hidpp20_long_request", fake_long)
+    assert get_battery._write_onboard_sector(10, 0x01, 11, 1, b"\x00" * 34) is False
+    assert 0x08 not in calls
+    assert 0x05 in calls
+
+
+def test_profile_helpers_name_head_rate_and_short_reads(monkeypatch):
+    """Verify NUL-terminated UTF-16LE name decoding, unknown head rate, and 1-byte rate fallback."""
+    assert get_battery._decode_profile_name_bytes(b"G\x00A\x00M\x00E\x00S\x00\x00\x00\xff\xff", 2) == "GAMES"
+
+    descr_calls = []
+    monkeypatch.setattr(get_battery, "_get_onboard_descr", lambda *a, **kw: descr_calls.append(a) or (255, 2))
+    monkeypatch.setattr(get_battery, "_read_onboard_sector", lambda *a, **kw: b"\x00\x01\x01\x00\x00\x02\x00\x00")
+    monkeypatch.setattr(get_battery, "_read_onboard_range", lambda *a, **kw: b"")
+    info = get_battery._list_onboard_profiles_fd(10, 0x01, ctx=(11, 1, 255, 2))
+    assert descr_calls == []
+    assert info["profiles"][0]["report_rate_hz"] is None
+
+    # Onboard fallback inside _query_report_rate_status_fd reads only 1 byte
+    read_lengths = []
+    monkeypatch.setattr(get_battery, "_flush_fd", lambda fd: None)
+    monkeypatch.setattr(get_battery, "_query_feature_index_status", lambda *a, **kw: (None, False))
+    monkeypatch.setattr(get_battery, "_get_onboard_context", lambda fd, idx: (11, 1, 255, 2))
+    monkeypatch.setattr(
+        get_battery,
+        "_read_onboard_range",
+        lambda fd, idx, pi, sec, start, length: read_lengths.append(length) or bytes([4]),
+    )
+    hz, _sup, offline, ctx = get_battery._query_report_rate_status_fd(10, 0x01)
+    assert hz == 250
+    assert offline is False
+    assert ctx == (11, 1, 255, 2)
+    assert read_lengths == [1]
+
+    # Onboard flash write failure must NOT silently fall back to volatile 0x8060
+    volatile_calls = []
+    monkeypatch.setattr(
+        get_battery,
+        "_query_feature_index_status",
+        lambda fd, idx, fid, sw_id=0x01: (13, False),
+    )
+    monkeypatch.setattr(
+        get_battery,
+        "_hidpp20_long_request",
+        lambda fd, idx, feat, fn, params=b"", sw_id=None, timeout_sec=0.3: (
+            volatile_calls.append(fn) or (bytes([0x11, idx, feat, 0, 0x8B]) + b"\x00" * 15, False)
+        )
+        if fn == 0x00
+        else (volatile_calls.append(fn) or (None, False)),
+    )
+    monkeypatch.setattr(get_battery, "_write_slot_report_rate", lambda *a, **kw: (False, "CRC mismatch"))
+    res = get_battery._set_report_rate_fd(10, 0x01, 500)
+    assert res["success"] is False
+    assert 0x02 not in volatile_calls
+
+
+def test_non_contiguous_profiles_and_refresh_error_visibility(tmp_path, monkeypatch):
+    """Verify non-contiguous enabled profiles are preserved and refresh errors are visible."""
+    app = _make_isolated_app(tmp_path, monkeypatch)
+    app.profiles = [
+        {"slot": 1, "name": "Profile 1", "enabled": True, "report_rate_hz": 250},
+        {"slot": 2, "name": "Profile 2", "enabled": False, "report_rate_hz": 1000},
+        {"slot": 3, "name": "GAMES", "enabled": True, "report_rate_hz": 1000},
+    ]
+    app.profile_count = 3
+    app.active_profile = 3
+    app.supported_report_rates = [1000, 500, 250, 125]
+    app._sync_control_checks()
+
+    # Exclusive QActionGroup must uncheck hidden disabled profile actions
+    assert not app.profile_actions[1].isChecked()
+    assert app.profile_actions[2].isChecked()
+
+    dlg = lb.SettingsDialog(app_instance=app)
+    assert dlg.profile_rate_combos[1].isEnabled()
+    assert not dlg.profile_rate_combos[2].isEnabled()
+    assert dlg.profile_rate_combos[3].isEnabled()
+    assert dlg.active_profile_combo.currentData() == 3
+
+    applied = []
+    monkeypatch.setattr(app, "apply_hardware_profiles", lambda spec: applied.append(spec))
+    dlg.save_settings()
+    assert applied == []
+
+    # Failed refresh while profiles are visible shows error in profiles_status_lbl
+    dlg2 = lb.SettingsDialog(app_instance=app)
+    dlg2._on_profiles_refreshed({"success": False, "error": "Mouse asleep"})
+    assert not dlg2.profiles_status_lbl.isHidden()
+    assert "Mouse asleep" in dlg2.profiles_status_lbl.text()
+
+
+def test_worker_serialization_debouncer_and_rate_probed(tmp_path, monkeypatch):
+    """Verify hardware tasks wait behind active polls, debouncer preserves state, and _rate_probed caches."""
+    app = _make_isolated_app(tmp_path, monkeypatch)
+    app.worker = None
+    app.hw_worker = None
+    app._pending_hw_task = None
+    app._pending_query_rate = False
+    app._rate_probed = False
+    app.has_valid_data = True
+    app.query_success = True
+    app.device_name = "G502 X PLUS"
+    app.last_percentage = 80
+    app.last_charging = False
+    app.battery_percentage = 80
+    app.is_charging = False
+    app.is_debouncing = False
+    app._debounce_attempts = 0
+
+    class _ManualWorker(lb.QtCore.QObject):
+        result_ready = lb.QtCoreSignal(dict)
+        finished = lb.QtCoreSignal()
+
+        def __init__(self, script_path, args=(), timeout_sec=4):
+            super().__init__()
+            self.args = list(args)
+            self._running = False
+
+        def isRunning(self):
+            return self._running
+
+        def start(self):
+            self._running = True
+
+        def finish(self, payload):
+            self._running = False
+            self.result_ready.emit(payload)
+            self.finished.emit()
+
+    created = []
+    monkeypatch.setattr(lb.LogitechBatteryTrayApp, "start_query", _REAL_START_QUERY)
+    monkeypatch.setattr(lb, "QueryWorker", lambda *a, **kw: created.append(_ManualWorker(*a, **kw)) or created[-1])
+
+    app.start_query()
+    assert len(created) == 1
+    assert created[0].args == ["--with-rate"]
+
+    # Hardware task queued behind active poll instead of racing on /dev/hidraw*
+    app.set_report_rate(500)
+    assert len(created) == 1
+    assert app._pending_hw_task is not None
+
+    # Finishing poll marks _rate_probed=True and dispatches queued hardware task
+    created[0].finish({"success": True, "percentage": 80, "status": "discharging", "status_code": 0})
+    lb.QtWidgets.QApplication.processEvents()
+    assert app._rate_probed is True
+    assert len(created) == 2
+    assert created[1].args == ["--set-rate", "500"]
+
+    created[1].finish({"success": True, "report_rate_hz": 500, "supported_report_rates": [1000, 500, 250]})
+    lb.QtWidgets.QApplication.processEvents()
+
+    # Next background poll skips --with-rate because _rate_probed is already True
+    app.start_query()
+    assert len(created) == 3
+    assert created[2].args == []
+    created[2].finish({"success": True, "percentage": 80, "status": "discharging", "status_code": 0, "device_name": "G502 X PLUS"})
+    lb.QtWidgets.QApplication.processEvents()
+
+    # Debouncer must not overwrite device_name or query_success before confirmation
+    app.query_success = False
+    app.handle_query_result({"success": True, "percentage": 40, "status": "discharging", "device_name": "Wrong"})
+    assert app.is_debouncing is True
+    assert app.query_success is False
+    assert app.device_name == "G502 X PLUS"
+
+    # Mismatched readings converge cleanly after retry cap
+    app.handle_query_result({"success": True, "percentage": 41, "status": "discharging", "device_name": "G502 X PLUS"})
+    assert app.is_debouncing is True
+    app.handle_query_result({"success": True, "percentage": 42, "status": "discharging", "device_name": "G502 X PLUS"})
+    assert app.is_debouncing is False
+    assert app.query_success is True
+    assert app.battery_percentage == 42
+
+
+def test_charge_eta_continuity_recalibration_ui_and_zoom(tmp_path, monkeypatch):
+    """Verify smooth CV taper across 85%, post-restart recalibration, UI polish, and zoom icon caching."""
+    t0 = 1000.0
+    samples_84 = [(t0, 64), (t0 + 1200.0, 84)]
+    samples_85 = [(t0, 65), (t0 + 1200.0, 85)]
+    eta_84 = lb.estimate_charge_seconds_left(samples_84, 84, status_code=1, now=t0 + 1200.0)
+    eta_85 = lb.estimate_charge_seconds_left(samples_85, 85, status_code=1, now=t0 + 1200.0)
+    assert eta_84 is not None and eta_85 is not None
+    # Equal 60%/hr rate across 84 -> 85 should step down smoothly by ~60s, not ~375s
+    assert 40.0 <= (eta_84 - eta_85) <= 90.0
+
+    app = _make_isolated_app(tmp_path, monkeypatch)
+    app.settings.clear()
+    app.battery_history = []
+    app.charge_start_time = time.time() - 600.0
+    app.charge_start_percent = 80
+    app.charge_samples = []  # Simulates app restart mid-charge
+    app.apply_battery_data(60, True, status_code=1)
+    assert app.charge_start_percent == 60
+    assert app.charge_samples and app.charge_samples[0][1] == 60
+
+    # make_battery_bar must not emit emoji characters
+    bar = app.make_battery_bar(50, is_charging=True)
+    assert all(ord(ch) < 0x1F000 for ch in bar)
+    assert len(bar) == 10
+
+    # Offline header retains known device name when has_valid_data=True
+    app.has_valid_data = True
+    app.query_success = False
+    app.device_name = "Logitech G502 X PLUS"
+    app.refresh_status_display()
+    assert app.header_action.text() == "Logitech G502 X PLUS"
+
+    # Integer action data stored for intervals and polling rates
+    assert [a.data() for a in app.interval_menu.actions()] == [5, 10, 30, 60]
+    assert [a.data() for a in app.report_rate_menu.actions()] == [1000, 500, 250, 125]
+
+    # Zoomed icons render cleanly and reuse cached QIcon instance
+    orig_scale, orig_style = app.icon_scale, app.programmatic_style
+    try:
+        app.icon_scale = 140
+        for style in (0, 5):
+            app.programmatic_style = style
+            ic1 = app.draw_battery_icon(75, False, False, False, "#E0E0E0")
+            ic2 = app.draw_battery_icon(75, False, False, False, "#E0E0E0")
+            assert not ic1.isNull()
+            assert ic1 is ic2
+    finally:
+        app.icon_scale, app.programmatic_style = orig_scale, orig_style

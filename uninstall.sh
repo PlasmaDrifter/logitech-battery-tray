@@ -47,11 +47,11 @@ done
 
 echo "Uninstalling Logitech Battery Monitor..."
 
-# 1. Stop any running instances
+# 1. Stop any running instances (patterns avoid matching uninstall.sh's own path)
 echo "Stopping any running instances..."
-pkill -f "Logitech Battery" 2>/dev/null || true
-pkill -f "logitech_battery.py" 2>/dev/null || true
-pkill -f "logitech-battery-tray" 2>/dev/null || true
+pkill -f "^Logitech Battery" 2>/dev/null || true
+pkill -f "logitech_battery[.]py" 2>/dev/null || true
+pkill -f "python3.*logitech-battery-tray" 2>/dev/null || true
 
 # 2. Remove installed binaries and launchers
 echo "Removing CLI launcher and desktop files..."
